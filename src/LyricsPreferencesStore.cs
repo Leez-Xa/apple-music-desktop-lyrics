@@ -155,11 +155,18 @@ namespace AMLyrics {
     ScreenDeviceName = "",
     Display = new LyricsDisplaySettings {
      FontSize = 30,
-     ForegroundHex = "#FFF7FA",
+     ColorPresetName = LyricsColorPresets.DefaultPresetName,
+     HighlightStartHex = "#FF2A85",
+     HighlightEndHex = "#00F0FF",
+     ForegroundHex = "#F4F8FF",
+     StrokeHex = "#140B24",
      BackgroundOpacity = 0,
      StrokeEnabled = true,
      ShadowEnabled = true,
      AnimateLongLines = true,
+     WordFloatEnabled = false,
+     WordGlowEnabled = false,
+     AnimationFps = 60,
      ShowTranslation = false,
      ShowRomanization = false,
      CustomColors = new int[0]
@@ -215,16 +222,25 @@ namespace AMLyrics {
     PreferredLrclibIds = preferences.PreferredLrclibIds == null || preferences.PreferredLrclibIds.Count == 0
      ? null
      : LyricsWindowPreferences.NormalizePreferredLrclibIds(preferences.PreferredLrclibIds),
+    PreferredSources = preferences.PreferredSources == null || preferences.PreferredSources.Count == 0
+     ? null
+     : LyricsWindowPreferences.NormalizePreferredSources(preferences.PreferredSources),
     Display = new PersistedDisplaySettings {
      FontSize = FiniteOrDefault(display.FontSize, 30),
-     ForegroundHex = display.ForegroundHex ?? "#FFF7FA",
+     ColorPresetName = String.IsNullOrWhiteSpace(display.ColorPresetName) ? LyricsColorPresets.DefaultPresetName : display.ColorPresetName,
+     HighlightStartHex = display.HighlightStartHex ?? "#FF2A85",
+     HighlightEndHex = display.HighlightEndHex ?? "#00F0FF",
+     ForegroundHex = display.ForegroundHex ?? "#F4F8FF",
      FontFamilyName = display.FontFamilyName ?? "Segoe UI",
      FontWeightName = display.FontWeightName ?? "常规",
-     StrokeHex = display.StrokeHex ?? "#0F0F12",
+     StrokeHex = display.StrokeHex ?? "#140B24",
      BackgroundOpacity = FiniteOrDefault(display.BackgroundOpacity, 0),
      StrokeEnabled = display.StrokeEnabled,
      ShadowEnabled = display.ShadowEnabled,
      AnimateLongLines = display.AnimateLongLines,
+     WordFloatEnabled = display.WordFloatEnabled,
+     WordGlowEnabled = display.WordGlowEnabled,
+     AnimationFps = display.AnimationFps == 30 ? 30 : 60,
      ShowTranslation = display.ShowTranslation,
      ShowRomanization = display.ShowRomanization,
      CustomColors = custom.Length > 0 ? custom : null
@@ -234,6 +250,41 @@ namespace AMLyrics {
 
   static LyricsWindowPreferences FromPersisted(PersistedPreferences persisted) {
    PersistedDisplaySettings display = persisted.Display ?? new PersistedDisplaySettings();
+   bool isLegacyDisplay = String.IsNullOrWhiteSpace(display.ColorPresetName) &&
+    String.IsNullOrWhiteSpace(display.HighlightStartHex) &&
+    String.IsNullOrWhiteSpace(display.HighlightEndHex);
+
+   string colorPresetName;
+   string highlightStartHex;
+   string highlightEndHex;
+   string foregroundHex;
+   string strokeHex;
+
+   if (isLegacyDisplay) {
+    string legacyFg = String.IsNullOrWhiteSpace(display.ForegroundHex) ? "#FFF7FA" : display.ForegroundHex.Trim();
+    string legacyStroke = String.IsNullOrWhiteSpace(display.StrokeHex) ? "#0F0F12" : display.StrokeHex.Trim();
+    if (String.Equals(legacyFg, "#FFF7FA", StringComparison.OrdinalIgnoreCase) &&
+     String.Equals(legacyStroke, "#0F0F12", StringComparison.OrdinalIgnoreCase)) {
+     colorPresetName = LyricsColorPresets.DefaultPresetName;
+     highlightStartHex = "#FF2A85";
+     highlightEndHex = "#00F0FF";
+     foregroundHex = "#F4F8FF";
+     strokeHex = "#140B24";
+    } else {
+     colorPresetName = LyricsColorPresets.CustomPresetName;
+     highlightStartHex = "#5CE1E6";
+     highlightEndHex = "#5CE1E6";
+     foregroundHex = legacyFg;
+     strokeHex = legacyStroke;
+    }
+   } else {
+    colorPresetName = display.ColorPresetName;
+    highlightStartHex = String.IsNullOrWhiteSpace(display.HighlightStartHex) ? "#FF2A85" : display.HighlightStartHex;
+    highlightEndHex = String.IsNullOrWhiteSpace(display.HighlightEndHex) ? "#00F0FF" : display.HighlightEndHex;
+    foregroundHex = String.IsNullOrWhiteSpace(display.ForegroundHex) ? "#F4F8FF" : display.ForegroundHex;
+    strokeHex = String.IsNullOrWhiteSpace(display.StrokeHex) ? "#140B24" : display.StrokeHex;
+   }
+
    LyricsWindowPreferences preferences = new LyricsWindowPreferences {
     Enabled = persisted.Enabled ?? false,
     Locked = persisted.Locked ?? false,
@@ -243,16 +294,23 @@ namespace AMLyrics {
     Width = FiniteOrDefault(persisted.Width, LyricsWindowPreferences.DefaultWidth),
     TimingOffsets = persisted.TimingOffsets,
     PreferredLrclibIds = LyricsWindowPreferences.NormalizePreferredLrclibIds(persisted.PreferredLrclibIds),
+    PreferredSources = LyricsWindowPreferences.NormalizePreferredSources(persisted.PreferredSources),
     Display = new LyricsDisplaySettings {
      FontSize = FiniteOrDefault(display.FontSize, 30),
-     ForegroundHex = String.IsNullOrWhiteSpace(display.ForegroundHex) ? "#FFF7FA" : display.ForegroundHex,
+     ColorPresetName = colorPresetName,
+     HighlightStartHex = highlightStartHex,
+     HighlightEndHex = highlightEndHex,
+     ForegroundHex = foregroundHex,
      FontFamilyName = String.IsNullOrWhiteSpace(display.FontFamilyName) ? "Segoe UI" : display.FontFamilyName,
      FontWeightName = String.IsNullOrWhiteSpace(display.FontWeightName) ? "常规" : display.FontWeightName,
-     StrokeHex = String.IsNullOrWhiteSpace(display.StrokeHex) ? "#0F0F12" : display.StrokeHex,
+     StrokeHex = strokeHex,
      BackgroundOpacity = FiniteOrDefault(display.BackgroundOpacity, 0),
      StrokeEnabled = display.StrokeEnabled ?? true,
      ShadowEnabled = display.ShadowEnabled ?? true,
      AnimateLongLines = display.AnimateLongLines ?? true,
+     WordFloatEnabled = display.WordFloatEnabled ?? false,
+     WordGlowEnabled = display.WordGlowEnabled ?? false,
+     AnimationFps = (display.AnimationFps ?? 60) == 30 ? 30 : 60,
      ShowTranslation = display.ShowTranslation ?? false,
      ShowRomanization = display.ShowRomanization ?? false,
      CustomColors = LyricsDisplaySettings.NormalizeCustomColors(display.CustomColors)
@@ -285,10 +343,14 @@ namespace AMLyrics {
    public PersistedDisplaySettings Display { get; set; }
    public Dictionary<string,double> TimingOffsets { get; set; }
    public Dictionary<string,int> PreferredLrclibIds { get; set; }
+   public Dictionary<string,string> PreferredSources { get; set; }
   }
 
   public sealed class PersistedDisplaySettings {
    public double? FontSize { get; set; }
+   public string ColorPresetName { get; set; }
+   public string HighlightStartHex { get; set; }
+   public string HighlightEndHex { get; set; }
    public string ForegroundHex { get; set; }
    public string FontFamilyName { get; set; }
    public string FontWeightName { get; set; }
@@ -297,6 +359,9 @@ namespace AMLyrics {
    public bool? StrokeEnabled { get; set; }
    public bool? ShadowEnabled { get; set; }
    public bool? AnimateLongLines { get; set; }
+   public bool? WordFloatEnabled { get; set; }
+   public bool? WordGlowEnabled { get; set; }
+   public int? AnimationFps { get; set; }
    public bool? ShowTranslation { get; set; }
    public bool? ShowRomanization { get; set; }
    public int[] CustomColors { get; set; }

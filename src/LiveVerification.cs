@@ -29,7 +29,10 @@ namespace AMLyrics {
    check(currentTrackHeading.Contains(sample.Track.Title), "Real metadata reaches the window");
    var document = lyrics.Read().Document;
    if (document == null || !document.IsSynchronized || document.Lines.Count < 2) throw new InvalidOperationException("Automatic lookup did not produce real synchronized lyrics: " + lyrics.Read().Error);
-   check(document.Source.StartsWith("LRCLIB", StringComparison.Ordinal), "Real synchronized lyrics fetched automatically from LRCLIB without importing files");
+   check(document.Source.StartsWith("LRCLIB", StringComparison.Ordinal) ||
+    document.Source.StartsWith("QQ 音乐", StringComparison.Ordinal) ||
+    document.Source.StartsWith("网易云音乐", StringComparison.Ordinal),
+    "Real synchronized lyrics fetched automatically from an online provider without importing files");
    check(document.Lines.Count > 1, "Remote lyrics contain real timed lines");
    string key = sample.Track.Key;
    SavePreview(Path.Combine(folder, "real-playback-preview.png"));

@@ -15,7 +15,7 @@ namespace AMLyrics {
    var sample = media.Read();
    if (sample.Track == null || !PlaybackMath.IsFresh(sample, DateTime.UtcNow)) return;
    string key = sample.Track.Key;
-   var dialog = new OpenFileDialog { Title = "为当前歌曲选择歌词（UTF-8 LRC / TXT）", Filter = "歌词文件 (*.lrc;*.txt)|*.lrc;*.txt|所有文件 (*.*)|*.*", CheckFileExists = true, Multiselect = false };
+   var dialog = new OpenFileDialog { Title = "为当前歌曲选择歌词（UTF-8 LRC / YRC / QRC / TTML / TXT）", Filter = "歌词文件 (*.lrc;*.yrc;*.qrc;*.ttml;*.txt)|*.lrc;*.yrc;*.qrc;*.ttml;*.txt|所有文件 (*.*)|*.*", CheckFileExists = true, Multiselect = false };
    importing = true;
    try {
     if (dialog.ShowDialog(this) != true) return;
@@ -68,7 +68,7 @@ namespace AMLyrics {
     var candidateState = online.ReadCandidateState(track);
     if (candidateState.TotalCount <= 1) {
      versionNoticeKey = key;
-     versionNotice = "当前歌曲在 LRCLIB 暂无其他可用版本";
+     versionNotice = "当前歌曲暂无其他可用词源版本";
     } else if (switched != null) {
      if (nativeLyrics != null) nativeLyrics.InvalidateEnrichedCache(key);
      lyrics.ReplaceDocument(key, switched);
@@ -84,7 +84,16 @@ namespace AMLyrics {
     if (!closing) Refresh();
    }
   }
-  void Empty(string heading, string detail, string state) { displayedLineIndex = -1; current.Text = heading; next.Text = detail; third.Text = ""; ApplyTrackLayoutMode(false); currentStatusText = state; currentSourceText = "自动歌词 · LRCLIB"; currentLanguageStatus = string.Empty; }
+  internal TimeSpan TimerInterval { get { return timer.Interval; } }
+  internal void UpdateTimerInterval(bool isPlaying, bool hasWordTiming) {
+   lastTrackIsPlaying = isPlaying;
+   int targetMs = (isPlaying && hasWordTiming) ? (displaySettings.AnimationFps == 30 ? 33 : 16) : 50;
+   TimeSpan desired = TimeSpan.FromMilliseconds(targetMs);
+   if (timer.Interval != desired) {
+    timer.Interval = desired;
+   }
+  }
+  void Empty(string heading, string detail, string state) { displayedLineIndex = -1; current.SetLyricLine(heading, null); next.SetLyricLine(detail, null); third.SetLyricLine("", null); ApplyTrackLayoutMode(false); UpdateTimerInterval(false, false); currentStatusText = state; currentSourceText = "自动歌词 · 多源优选"; currentLanguageStatus = string.Empty; }
   void UpdateLanguageStatus(bool hasTrans, bool hasRom, NativeLyricsSnapshot snap) {
    if (hasTrans && hasRom) {
     currentLanguageStatus = "当前歌曲已加载：原文 + 音译 + 翻译" + (displaySettings.ShowTranslation && displaySettings.ShowRomanization ? "（紧凑三轨）" : "");
@@ -200,9 +209,10 @@ namespace AMLyrics {
      var resolvedLive = LyricsTrackResolver.ResolveLines(liveLines, nativeSnap.ActiveIndex, displaySettings.ShowTranslation, displaySettings.ShowRomanization);
      ApplyTrackLayoutMode(resolvedLive.ShowTertiary);
      displayedLineIndex = nativeSnap.ActiveIndex;
-     current.Text = resolvedLive.Primary;
-     next.Text = resolvedLive.Secondary;
-     third.Text = resolvedLive.Tertiary;
+     current.SetLyricLine(resolvedLive.Primary, null);
+     next.SetLyricLine(resolvedLive.Secondary, null);
+     third.SetLyricLine(resolvedLive.Tertiary, null);
+     UpdateTimerInterval(track.IsPlaying, false);
      currentSourceText = "Apple Music 原生歌词（实时跟随）";
      currentStatusText = track.IsPlaying ? "原生同步中" : "已暂停";
      UpdateLanguageStatus(resolvedLive.HasTranslation, resolvedLive.HasRomanization, nativeSnap);
@@ -222,23 +232,26 @@ namespace AMLyrics {
     ApplyTrackLayoutMode(false);
     string firstOrig, firstRom, firstTrans;
     LyricsTrackResolver.ExtractParts(doc.Lines[0], out firstOrig, out firstRom, out firstTrans);
-    current.Text = firstOrig;
+    current.SetLyricLine(firstOrig, null);
     if (doc.Lines.Count > 1) {
      string secondOrig, secondRom, secondTrans;
      LyricsTrackResolver.ExtractParts(doc.Lines[1], out secondOrig, out secondRom, out secondTrans);
-     next.Text = secondOrig;
+     next.SetLyricLine(secondOrig, null);
     } else {
-     next.Text = "此文件没有时间戳";
+     next.SetLyricLine("此文件没有时间戳", null);
     }
-    third.Text = "";
+    third.SetLyricLine("", null);
+    UpdateTimerInterval(false, false);
     currentStatusText = "仅有非同步歌词";
     UpdateLanguageStatus(false, false, nativeLyrics == null ? null : nativeLyrics.ReadSnapshot());
     UpdateSettingsPanel(fresh, track);
     return;
    }
    if (!sample.TimelineReliable) {
-    ApplyTrackLayoutMode(false); third.Text = "";
-    current.Text = "时间轴不可用"; next.Text = "已加载同步歌词，等待可靠播放位置"; currentStatusText = "同步已暂停";
+    ApplyTrackLayoutMode(false); third.SetLyricLine("", null);
+    current.SetLyricLine("时间轴不可用", null); next.SetLyricLine("已加载同步歌词，等待可靠播放位置", null);
+    UpdateTimerInterval(false, false);
+    currentStatusText = "同步已暂停";
     UpdateSettingsPanel(fresh, track);
     return;
    }
@@ -248,9 +261,15 @@ namespace AMLyrics {
    displayedLineIndex = index;
    var resolved = LyricsTrackResolver.Resolve(doc, index, displaySettings.ShowTranslation, displaySettings.ShowRomanization);
    ApplyTrackLayoutMode(resolved.ShowTertiary);
-   current.Text = resolved.Primary;
-   next.Text = resolved.Secondary;
-   third.Text = resolved.Tertiary;
+   LyricLine activeLine = (index >= 0 && index < doc.Lines.Count) ? doc.Lines[index] : null;
+   bool lineHasWords = activeLine != null && activeLine.HasWordTiming;
+   current.SetLyricLine(resolved.Primary, lineHasWords ? activeLine.Words : null);
+   if (lineHasWords) {
+    current.SetPlaybackTime(position);
+   }
+   next.SetLyricLine(resolved.Secondary, null);
+   third.SetLyricLine(resolved.Tertiary, null);
+   UpdateTimerInterval(track.IsPlaying, lineHasWords);
    currentStatusText = track.IsPlaying ? "同步中" : "已暂停";
    double adjustment = Math.Round(offset - LyricTiming.DefaultLeadSeconds, 1);
    if (Math.Abs(adjustment) > 0.001) {
@@ -797,6 +816,199 @@ namespace AMLyrics {
    }
    check(!LyricsOverlayHover.IsHandleCloaked(IntPtr.Zero) && !LyricsOverlayHover.IsWindowCloaked(this),
     "Window: active overlay is not reported as DWM-cloaked");
+
+   CheckKaraokeAndAdaptiveSettings(folder, fake, check);
+  }
+  static bool HasNonTextBoxScrollViewer(DependencyObject root) {
+   if (root == null) return false;
+   int count = VisualTreeHelper.GetChildrenCount(root);
+   for (int i = 0; i < count; i++) {
+    DependencyObject child = VisualTreeHelper.GetChild(root, i);
+    var sv = child as ScrollViewer;
+    if (sv != null && !(sv.TemplatedParent is System.Windows.Controls.Primitives.TextBoxBase)) return true;
+    if (HasNonTextBoxScrollViewer(child)) return true;
+   }
+   return false;
+  }
+  void CheckKaraokeAndAdaptiveSettings(string folder, TestMediaSource fake, Action<bool,string> check) {
+   RestoreWindow();
+   var sweepLine = new LyricLine(10.0, "你好世界和平安康");
+   for (int i = 0; i < 8; i++) {
+    sweepLine.Words.Add(new LyricWord(10.0 + i, 11.0 + i, sweepLine.Text.Substring(i, 1), i, 1));
+   }
+   var sweepDoc = new LyricDocument {
+    IsSynchronized = true,
+    ProviderId = "qq",
+    Source = "QQ 音乐（逐字） · 扫光测试",
+    Lines = new System.Collections.Generic.List<LyricLine> {
+     sweepLine,
+     new LyricLine(20.0, "下一句静态副轨歌词")
+    }
+   };
+
+   Width = LyricsLayoutMetrics.DefaultWidth;
+   Top = SystemParameters.WorkArea.Top + 100;
+   displaySettings.ColorPresetName = LyricsColorPresets.DefaultPresetName;
+   displaySettings.HighlightStartHex = "#FF2A85";
+   displaySettings.HighlightEndHex = "#00F0FF";
+   displaySettings.ForegroundHex = "#F4F8FF";
+   displaySettings.StrokeHex = "#140B24";
+   displaySettings.StrokeEnabled = true;
+   displaySettings.ShadowEnabled = true;
+   displaySettings.BackgroundOpacity = 0;
+   displaySettings.FontSize = 36;
+   displaySettings.WordFloatEnabled = false;
+   displaySettings.WordGlowEnabled = false;
+   displaySettings.AnimationFps = 60;
+   displaySettings.ShowTranslation = false;
+   displaySettings.ShowRomanization = false;
+   ApplyDisplaySettings();
+
+   fake.Sample = TestMediaSource.Connected("卡拉OK扫光测试", 12.5);
+   fake.Sample.Track.IsPlaying = false;
+   local.Assign(fake.Sample.Track.Key, sweepDoc);
+   pendingSelection = lyrics.SelectAsync(fake.Sample.Track);
+   pendingSelection.GetAwaiter().GetResult();
+   Refresh();
+   UpdateLayout();
+
+   check(current.HasActiveWordTiming && current.ComputedWordSpanCount == 8 && !next.HasActiveWordTiming,
+    "Window: karaoke sweep computes word spans only for primary track");
+
+   // Render offscreen at 50% line progress (12.5 + 1.5 = 14.0s) and verify left chromatic highlight vs right unplayed white + static secondary.
+   var sweepBmp = new RenderTargetBitmap((int)Math.Ceiling(ActualWidth), (int)Math.Ceiling(ActualHeight), 96, 96, PixelFormats.Pbgra32);
+   sweepBmp.Render(this);
+   var sweepEncoder = new PngBitmapEncoder();
+   sweepEncoder.Frames.Add(BitmapFrame.Create(sweepBmp));
+   using (var stream = File.Create(Path.Combine(folder, "lyrics-karaoke-sweep-preview.png"))) {
+    sweepEncoder.Save(stream);
+   }
+   int bmpW = sweepBmp.PixelWidth;
+   int bmpH = sweepBmp.PixelHeight;
+   byte[] pixels = new byte[bmpW * 4 * bmpH];
+   sweepBmp.CopyPixels(pixels, bmpW * 4, 0);
+   int splitY = (int)Math.Round(current.TranslatePoint(new Point(0, current.ActualHeight), contentRoot).Y);
+   bool leftHasChromaticHighlight = false;
+   bool rightHasWhiteUnplayed = false;
+   bool rightFarHasChromaticHighlight = false;
+   bool nextHasChromaticHighlight = false;
+   for (int py = 0; py < bmpH; py++) {
+    int rowOffset = py * bmpW * 4;
+    for (int px = 0; px < bmpW; px++) {
+     int idx = rowOffset + px * 4;
+     byte b = pixels[idx];
+     byte g = pixels[idx + 1];
+     byte r = pixels[idx + 2];
+     byte a = pixels[idx + 3];
+     if (a < 180) continue;
+     int chroma = Math.Max(Math.Abs(r - g), Math.Max(Math.Abs(r - b), Math.Abs(g - b)));
+     if (py < splitY) {
+      if (px < bmpW / 2 - 10 && chroma >= 45) leftHasChromaticHighlight = true;
+      if (px > bmpW / 2 + 10 && r >= 220 && g >= 220 && b >= 220 && chroma <= 25) rightHasWhiteUnplayed = true;
+      if (px > bmpW / 2 + 40 && chroma >= 45) rightFarHasChromaticHighlight = true;
+     } else {
+      if (chroma >= 45) nextHasChromaticHighlight = true;
+     }
+    }
+   }
+   check(leftHasChromaticHighlight && rightHasWhiteUnplayed && !rightFarHasChromaticHighlight && !nextHasChromaticHighlight,
+    "Window: karaoke sweep renders dual-color highlight on left half, unplayed base on right half, and static secondary track");
+
+   // 30 / 60 FPS scheduling
+   fake.Sample.Track.IsPlaying = true;
+   Refresh();
+   check(TimerInterval == TimeSpan.FromMilliseconds(16), "Window: playing word-synced lyric uses 60 FPS (16ms) timer interval by default");
+   OpenSettings();
+   UpdateLayout();
+   Dispatcher.Invoke(new Action(() => { }), System.Windows.Threading.DispatcherPriority.ContextIdle);
+   settingsPanel.AnimationFpsCombo.SelectedIndex = 1;
+   UpdateLayout();
+   check(displaySettings.AnimationFps == 30 && TimerInterval == TimeSpan.FromMilliseconds(33),
+    "Window: switching AnimationFps to 30 FPS updates timer interval to 33ms immediately");
+   fake.Sample.Track.IsPlaying = false;
+   Refresh();
+   check(TimerInterval == TimeSpan.FromMilliseconds(50), "Window: pausing restores 50ms timer interval");
+
+   // Adaptive auto-height settings panel + zero ScrollViewer + zero clipping + dual-column controls
+   settingsPanel.SectionTabs.SelectedIndex = 0;
+   UpdateLayout();
+   Dispatcher.Invoke(new Action(() => { }), System.Windows.Threading.DispatcherPriority.ContextIdle);
+   SavePreview(Path.Combine(folder, "lyrics-settings-display-preview.png"), settingsPanel.PopupSurface);
+   double surfaceH = settingsPanel.PopupSurface.ActualHeight;
+   double surfaceW = settingsPanel.PopupSurface.ActualWidth;
+   bool noScrollViewer = !HasNonTextBoxScrollViewer(settingsPanel.PopupSurface);
+   Point fpsBottom = settingsPanel.WordGlowCheckBox.TranslatePoint(new Point(0, settingsPanel.WordGlowCheckBox.ActualHeight), settingsPanel.PopupSurface);
+   Point presetTop = settingsPanel.ColorPresetCombo.TranslatePoint(new Point(0, 0), settingsPanel.PopupSurface);
+   check(double.IsNaN(settingsPanel.Height) && noScrollViewer && surfaceW >= 460 && surfaceH > 0 &&
+    presetTop.Y > 0 && fpsBottom.Y <= surfaceH - 4,
+    string.Format("Window: adaptive settings panel uses auto-height without ScrollViewer and fits all Display controls cleanly (noSV={0}, w={1:0}, h={2:0}, presetY={3:0}, glowBottom={4:0})", noScrollViewer, surfaceW, surfaceH, presetTop.Y, fpsBottom.Y));
+
+   // Stroke checkbox + stroke color integrated enable/disable
+   settingsPanel.StrokeCheckBox.IsChecked = false;
+   UpdateLayout();
+   check(!displaySettings.StrokeEnabled && !current.StrokeEnabled &&
+    !settingsPanel.StrokeColorBox.IsEnabled && !settingsPanel.StrokeColorPickerButton.IsEnabled,
+    "Window: unchecking stroke disables stroke rendering and disables stroke color inputs");
+   settingsPanel.StrokeCheckBox.IsChecked = true;
+   UpdateLayout();
+   check(displaySettings.StrokeEnabled && current.StrokeEnabled &&
+    settingsPanel.StrokeColorBox.IsEnabled && settingsPanel.StrokeColorPickerButton.IsEnabled,
+    "Window: re-checking stroke restores stroke rendering and enables stroke color inputs");
+
+   // Preset selection and automatic switch to Custom
+   settingsPanel.ColorPresetCombo.SelectedItem = "马卡龙甜心";
+   UpdateLayout();
+   check(displaySettings.HighlightStartHex == "#FF8FAB" && displaySettings.HighlightEndHex == "#72EFDD" &&
+    current.HighlightStartColor == Color.FromRgb(0xFF, 0x8F, 0xAB) &&
+    current.HighlightEndColor == Color.FromRgb(0x72, 0xEF, 0xDD),
+    "Window: selecting a built-in color preset updates all colors and live presenter brushes immediately");
+   settingsPanel.HighlightStartColorBox.Text = "#112233";
+   UpdateLayout();
+   check(string.Equals(settingsPanel.ColorPresetCombo.SelectedItem as string, LyricsColorPresets.CustomPresetName, StringComparison.Ordinal) &&
+    displaySettings.ColorPresetName == LyricsColorPresets.CustomPresetName,
+    "Window: editing a highlight color box automatically switches ColorPresetCombo to Custom");
+
+   // Optional WordFloat and WordGlow toggles without vertical clipping
+   settingsPanel.WordFloatCheckBox.IsChecked = true;
+   settingsPanel.WordGlowCheckBox.IsChecked = true;
+   UpdateLayout();
+   check(displaySettings.WordFloatEnabled && displaySettings.WordGlowEnabled &&
+    current.WordFloatEnabled && current.WordGlowEnabled && FitsTrackVertically(current),
+    "Window: WordFloatEnabled and WordGlowEnabled toggles apply cleanly without vertical clipping");
+   settingsPanel.WordFloatCheckBox.IsChecked = false;
+   settingsPanel.WordGlowCheckBox.IsChecked = false;
+   CloseSettings();
+
+   // Long word-synced line active-word center tracking + vertical resize WordSpan sync
+   var longWordLine = new LyricLine(10.0, string.Concat(System.Linq.Enumerable.Repeat("长句逐字扫光焦点跟随", 5)));
+   int longChars = longWordLine.Text.Length;
+   for (int i = 0; i < longChars; i++) {
+    longWordLine.Words.Add(new LyricWord(10.0 + i * 0.4, 10.4 + i * 0.4, longWordLine.Text.Substring(i, 1), i, 1));
+   }
+   Width = LyricsLayoutMetrics.MinimumWidth;
+   displaySettings.AnimateLongLines = true;
+   displaySettings.FontSize = 36;
+   ApplyDisplaySettings();
+   current.SetLyricLine(longWordLine.Text, longWordLine.Words);
+   UpdateLayout();
+   current.SetPlaybackTime(11.0);
+   double shiftEarly = current.CurrentShiftX;
+   current.SetPlaybackTime(10.0 + longChars * 0.22);
+   double shiftMid = current.CurrentShiftX;
+   current.SetPlaybackTime(10.0 + longChars * 0.4 + 1.0);
+   double shiftEnd = current.CurrentShiftX;
+   check(current.Presentation.Mode == (SystemParameters.ClientAreaAnimation ? LyricsLongLineMode.Marquee : LyricsLongLineMode.Ellipsis) &&
+    (!SystemParameters.ClientAreaAnimation || (Math.Abs(shiftEarly) < 0.1 && shiftMid < 0 && shiftEnd <= shiftMid)),
+    "Window: long word-synced line tracks active word at center and clamps cleanly at both ends");
+
+   double progressBeforeResize = current.CurrentProgressX;
+   StartResizeSession(ResizeEdge.Bottom, new Point(0, 0));
+   ApplyResizeDelta(0, 30);
+   FinishResize(true);
+   UpdateLayout();
+   check(displaySettings.FontSize > 36 && current.ComputedWordSpanCount == longChars &&
+    current.CurrentProgressX > progressBeforeResize && FitsTrackVertically(current),
+    "Window: vertical edge font resize recalculates WordSpans proportionally without clipping");
   }
  }
  public sealed class TestMediaSource : IMediaSource, IMediaSourceLifecycle {

@@ -44,6 +44,7 @@ class Stage2Tests {
     TestCustomColorPaletteState();
     TestSettingsPopupPlacement();
     TestStandbyWatcherStopIncludeHost(watchExePath);
+    TestWordPreservationAndKaraokeMath(tempRoot);
    } catch (Exception ex) {
    Console.WriteLine("FAIL Unhandled exception: " + ex);
    failures++;
@@ -939,8 +940,133 @@ class Stage2Tests {
   Check(Math.Abs(clearedBelow[0].Point.Y - (90 + 34 + 8)) < 0.1,
    "SettingsPopup: below placement offsets cleanly past same-side toolbar clearance");
 
-  var clearedAbove = LyricsSettingsPopupPlacement.ComputePlacements(new System.Windows.Size(432, 472), new System.Windows.Size(760, 90), 8, true, 0, 34);
-  Check(Math.Abs(clearedAbove[0].Point.Y - (-472 - 34 - 8)) < 0.1,
+  var clearedAbove = LyricsSettingsPopupPlacement.ComputePlacements(new System.Windows.Size(476, 420), new System.Windows.Size(760, 90), 8, true, 0, 34);
+  Check(Math.Abs(clearedAbove[0].Point.Y - (-420 - 34 - 8)) < 0.1,
    "SettingsPopup: above placement offsets cleanly past same-side toolbar clearance");
+
+  var autoHeightBelow = LyricsSettingsPopupPlacement.ShouldPlaceAbove(100, 190, 445, 8, 0, 1040, 34, 0);
+  Check(!autoHeightBelow, "SettingsPopup: dynamic auto-height 445px prefers below when space suffices");
+ }
+
+ static void TestWordPreservationAndKaraokeMath(string tempRoot) {
+  var wordLine0 = new LyricLine(10.0, "晴天，刮风这天!");
+  wordLine0.Words.Add(new LyricWord(10.0, 11.0, "晴天", 0, 2));
+  wordLine0.Words.Add(new LyricWord(11.0, 12.0, "刮风这天", 3, 4));
+  var sameBase = new LyricDocument {
+   Source = "QQ 音乐",
+   ProviderId = "qq",
+   IsSynchronized = true,
+   Lines = new List<LyricLine> {
+    wordLine0,
+    new LyricLine(15.5, "我想起你的脸"),
+    new LyricLine(20.25, "故事的小黄花"),
+    new LyricLine(25.75, "从出生那年就飘着")
+   }
+  };
+  var sameNative = new NativeLyricsSnapshot {
+   Availability = NativeLyricsAvailability.Available,
+   HasTranslation = true,
+   Entries = new List<NativeLyricEntry> {
+    new NativeLyricEntry { Text = "晴天, 刮風這天？", Translation = "Sunny day, windy day" },
+    new NativeLyricEntry { Text = "我想起你的臉", Translation = "I remember your face" },
+    new NativeLyricEntry { Text = "故事的小黃花", Translation = "Little yellow flower" },
+    new NativeLyricEntry { Text = "從出生那年就飄著", Translation = "Floating since birth" }
+   }
+  };
+  var sameEnriched = NativeLyricsAligner.Enrich(sameBase, sameNative);
+  Check(sameEnriched != null && sameEnriched.ProviderId == "qq" && sameEnriched.IsWordSynchronized &&
+   sameEnriched.Lines[0].Words.Count == 2 && sameEnriched.Lines[0].Words[1].Text == "刮风这天" &&
+   sameEnriched.Lines[0].Translation == "Sunny day, windy day",
+   "NativeLyricsAligner: same-script enrichment preserves ProviderId and LyricWord timings");
+
+  var romLine0 = new LyricLine(10.0, "Geu ttae aiseutineun nae mat choeaeyeotjana");
+  romLine0.Words.Add(new LyricWord(10.0, 10.5, "Geu", 0, 3));
+  var crossBase = new LyricDocument {
+   Source = "LRCLIB",
+   ProviderId = "lrclib",
+   IsSynchronized = true,
+   Lines = new List<LyricLine> {
+    romLine0,
+    new LyricLine(15.0, "Matjana crime signs"),
+    new LyricLine(20.0, "Saekom dalkom jelly"),
+    new LyricLine(25.0, "Algo boni smelly")
+   }
+  };
+  var crossNative = new NativeLyricsSnapshot {
+   Availability = NativeLyricsAvailability.Available,
+   HasTranslation = true,
+   Entries = new List<NativeLyricEntry> {
+    new NativeLyricEntry { Text = "그때 아이스티는 내 맛 최애였잖아", Translation = "那时冰红茶正好是我最爱的口味" },
+    new NativeLyricEntry { Text = "맞잖아 Crime signs", Translation = "没错吧 犯罪信号" },
+    new NativeLyricEntry { Text = "새콤 달콤 Jelly", Translation = "酸酸甜甜的果冻" },
+    new NativeLyricEntry { Text = "알고 보니 Smelly", Translation = "原来有股怪味" }
+   }
+  };
+  var crossEnriched = NativeLyricsAligner.Enrich(crossBase, crossNative);
+  Check(crossEnriched != null && !crossEnriched.Lines[0].HasWordTiming && !crossEnriched.IsWordSynchronized,
+   "NativeLyricsAligner: cross-script Hangul replacement clears misaligned Words honestly");
+
+  Near(KaraokeSweepMath.ComputeFeatherWidth(10), 4.5, "KaraokeSweepMath: feather clamps at 4.5 min");
+  Near(KaraokeSweepMath.ComputeFeatherWidth(30), 6.6, "KaraokeSweepMath: feather scales proportionally (30 * 0.22)");
+  Near(KaraokeSweepMath.ComputeFeatherWidth(80), 14.0, "KaraokeSweepMath: feather clamps at 14.0 max");
+  var spans = new[] {
+   new LyricWordVisualSpan(1.0, 2.0, 0, 50, 0, 1),
+   new LyricWordVisualSpan(2.5, 4.5, 50, 150, 1, 1)
+  };
+  int activeIdx; double activeProg;
+  Near(KaraokeSweepMath.ComputeProgressX(spans, 0.5, 150, out activeIdx, out activeProg), 0, "KaraokeSweepMath: before start returns 0");
+  Check(activeIdx == -1, "KaraokeSweepMath: before start has no active word");
+  Near(KaraokeSweepMath.ComputeProgressX(spans, 2.25, 150, out activeIdx, out activeProg), 50, "KaraokeSweepMath: breath pause holds at previous RightX");
+  Near(KaraokeSweepMath.ComputeProgressX(spans, 3.5, 150, out activeIdx, out activeProg), 100, "KaraokeSweepMath: mid-word interpolates linearly");
+  Check(activeIdx == 1 && Math.Abs(activeProg - 0.5) < 0.0001, "KaraokeSweepMath: active word index and progress match");
+  Near(KaraokeSweepMath.ComputeProgressX(spans, 5.0, 150, out activeIdx, out activeProg), 150, "KaraokeSweepMath: after end returns full width");
+  Near(KaraokeSweepMath.ComputeActiveWordShiftX(100, 400, 900, true), 0, "KaraokeSweepMath: first half keeps ShiftX at 0");
+  Near(KaraokeSweepMath.ComputeActiveWordShiftX(350, 400, 900, true), -150, "KaraokeSweepMath: past midpoint centers active word");
+  Near(KaraokeSweepMath.ComputeActiveWordShiftX(880, 400, 900, true), -502, "KaraokeSweepMath: near end clamps ShiftX at MaxShift");
+
+  Check(LyricsColorPresets.All.Count == 7 && LyricsColorPresets.PresetNames.Count == 8 &&
+   LyricsColorPresets.FindByName("霓虹流光").HighlightStartHex == "#FF2A85" &&
+   LyricsColorPresets.MatchPresetName("#FF8FAB", "#72EFDD", "#FFFDF9", "#281C2D") == "马卡龙甜心" &&
+   LyricsColorPresets.MatchPresetName("#123456", "#72EFDD", "#FFFDF9", "#281C2D") == "自定义",
+   "LyricsColorPresets: 7 built-in presets and custom auto-matching work accurately");
+
+  string newPrefsPath = Path.Combine(tempRoot, "karaoke-prefs.json");
+  var kStore = new LyricsPreferencesStore(newPrefsPath);
+  var kPrefs = LyricsPreferencesStore.CreateDefaultPreferences();
+  kPrefs.Display.ColorPresetName = "马卡龙甜心";
+  kPrefs.Display.HighlightStartHex = "#FF8FAB";
+  kPrefs.Display.HighlightEndHex = "#72EFDD";
+  kPrefs.Display.ForegroundHex = "#FFFDF9";
+  kPrefs.Display.StrokeHex = "#281C2D";
+  kPrefs.Display.WordFloatEnabled = true;
+  kPrefs.Display.WordGlowEnabled = true;
+  kPrefs.Display.AnimationFps = 30;
+  kPrefs.PreferredSources["AppleMusic|Song|Artist|Album"] = "qq";
+  Check(kStore.Save(kPrefs).Succeeded, "PreferencesStore: saves karaoke display fields and PreferredSources");
+  var kLoaded = new LyricsPreferencesStore(newPrefsPath).Load();
+  Check(kLoaded.Status == LyricsPreferencesLoadStatus.Loaded &&
+   kLoaded.Preferences.Display.ColorPresetName == "马卡龙甜心" &&
+   kLoaded.Preferences.Display.HighlightStartHex == "#FF8FAB" &&
+   kLoaded.Preferences.Display.WordFloatEnabled &&
+   kLoaded.Preferences.Display.WordGlowEnabled &&
+   kLoaded.Preferences.Display.AnimationFps == 30 &&
+   kLoaded.Preferences.PreferredSources["AppleMusic|Song|Artist|Album"] == "qq",
+   "PreferencesStore: roundtrip preserves karaoke presets, effects, 30 FPS, and PreferredSources");
+
+  string legacyDefaultPath = Path.Combine(tempRoot, "legacy-default-v1.json");
+  File.WriteAllText(legacyDefaultPath, "{\"Version\":1,\"Enabled\":true,\"Width\":760,\"Display\":{\"FontSize\":30,\"ForegroundHex\":\"#FFF7FA\",\"StrokeHex\":\"#0F0F12\"}}", new UTF8Encoding(false));
+  var legacyDefaultLoaded = new LyricsPreferencesStore(legacyDefaultPath).Load();
+  Check(legacyDefaultLoaded.Preferences.Display.ColorPresetName == "霓虹流光" &&
+   legacyDefaultLoaded.Preferences.Display.HighlightStartHex == "#FF2A85" &&
+   legacyDefaultLoaded.Preferences.Display.HighlightEndHex == "#00F0FF",
+   "PreferencesStore: legacy default colors upgrade to Neon Glow preset");
+
+  string legacyCustomPath = Path.Combine(tempRoot, "legacy-custom-v1.json");
+  File.WriteAllText(legacyCustomPath, "{\"Version\":1,\"Enabled\":true,\"Width\":760,\"Display\":{\"FontSize\":30,\"ForegroundHex\":\"#AABBCC\",\"StrokeHex\":\"#112233\"}}", new UTF8Encoding(false));
+  var legacyCustomLoaded = new LyricsPreferencesStore(legacyCustomPath).Load();
+  Check(legacyCustomLoaded.Preferences.Display.ColorPresetName == "自定义" &&
+   legacyCustomLoaded.Preferences.Display.ForegroundHex == "#AABBCC" &&
+   legacyCustomLoaded.Preferences.Display.StrokeHex == "#112233",
+   "PreferencesStore: legacy custom colors are preserved under Custom preset");
  }
 }

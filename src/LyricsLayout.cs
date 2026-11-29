@@ -1,9 +1,85 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Windows;
 using System.Windows.Media;
 
 namespace AMLyrics {
+ public struct LyricWordVisualSpan {
+  public double StartSeconds;
+  public double EndSeconds;
+  public double LeftX;
+  public double RightX;
+  public int StartCharIndex;
+  public int Length;
+
+  public LyricWordVisualSpan(double startSeconds, double endSeconds, double leftX, double rightX, int startCharIndex, int length) {
+   StartSeconds = startSeconds;
+   EndSeconds = endSeconds;
+   LeftX = leftX;
+   RightX = rightX;
+   StartCharIndex = startCharIndex;
+   Length = length;
+  }
+ }
+
+ public static class KaraokeSweepMath {
+  public static double ComputeFeatherWidth(double fontSize) {
+   return Clamp(fontSize * 0.22, 4.5, 14.0);
+  }
+
+  public static double ComputeWordFloatPeak(double fontSize) {
+   return Clamp(fontSize * 0.09, 1.8, 4.2);
+  }
+
+  public static double ComputeWordFloatOffsetY(double fontSize, double wordProgress) {
+   return -ComputeWordFloatPeak(fontSize) * Math.Sin(Clamp(wordProgress, 0, 1) * Math.PI);
+  }
+
+  public static double ComputeProgressX(IList<LyricWordVisualSpan> spans, double playbackSeconds, double textWidth, out int activeWordIndex, out double activeWordProgress) {
+   activeWordIndex = -1;
+   activeWordProgress = 0;
+   double safeWidth = Math.Max(0, textWidth);
+   if (spans == null || spans.Count == 0 || double.IsNaN(playbackSeconds) || double.IsInfinity(playbackSeconds)) return 0;
+   if (playbackSeconds <= spans[0].StartSeconds) return 0;
+   int lastIndex = spans.Count - 1;
+   if (playbackSeconds >= spans[lastIndex].EndSeconds) return safeWidth;
+
+   for (int i = 0; i < spans.Count; i++) {
+    LyricWordVisualSpan span = spans[i];
+    if (playbackSeconds >= span.StartSeconds && playbackSeconds < span.EndSeconds) {
+     double duration = Math.Max(0.001, span.EndSeconds - span.StartSeconds);
+     double ratio = Clamp((playbackSeconds - span.StartSeconds) / duration, 0, 1);
+     activeWordIndex = i;
+     activeWordProgress = ratio;
+     double left = Clamp(span.LeftX, 0, safeWidth);
+     double right = Clamp(Math.Max(left, span.RightX), 0, safeWidth);
+     return left + ratio * (right - left);
+    }
+    if (i < lastIndex && playbackSeconds >= span.EndSeconds && playbackSeconds < spans[i + 1].StartSeconds) {
+     return Clamp(span.RightX, 0, safeWidth);
+    }
+   }
+
+   for (int i = lastIndex; i >= 0; i--) {
+    if (playbackSeconds >= spans[i].EndSeconds) return Clamp(spans[i].RightX, 0, safeWidth);
+   }
+   return 0;
+  }
+
+  public static double ComputeActiveWordShiftX(double progressX, double viewportWidth, double textWidth, bool strokeEnabled) {
+   if (viewportWidth <= 0 || textWidth <= viewportWidth) return 0;
+   double maxShift = Math.Max(0, textWidth - viewportWidth + (strokeEnabled ? 2.0 : 0.0));
+   double shift = Clamp(progressX - viewportWidth / 2.0, 0, maxShift);
+   return shift <= 0 ? 0 : -shift;
+  }
+
+  static double Clamp(double value, double minimum, double maximum) {
+   if (maximum < minimum) return minimum;
+   return Math.Max(minimum, Math.Min(maximum, value));
+  }
+ }
+
  public sealed class LyricsLinePresentation {
   public readonly string Text;
   public readonly double FontSize;
@@ -52,6 +128,10 @@ namespace AMLyrics {
   }
 
   internal static LyricsLineVerticalMetrics MeasureVertical(FormattedText formatted, Geometry glyphs, bool strokeEnabled, bool shadowEnabled, double dpiScaleY) {
+   return MeasureVertical(formatted, glyphs, strokeEnabled, shadowEnabled, dpiScaleY, 0);
+  }
+
+  internal static LyricsLineVerticalMetrics MeasureVertical(FormattedText formatted, Geometry glyphs, bool strokeEnabled, bool shadowEnabled, double dpiScaleY, double extraTopPadding) {
    double top = 0;
    double bottom = formatted.Height;
    Rect glyphBounds = glyphs.Bounds;
@@ -63,6 +143,9 @@ namespace AMLyrics {
      top = Math.Min(top, glyphBounds.Top + ShadowOffsetY);
      bottom = Math.Max(bottom, glyphBounds.Bottom + ShadowOffsetY);
     }
+   }
+   if (extraTopPadding > 0) {
+    top -= extraTopPadding;
    }
 
    double topPixels = Math.Floor(top * dpiScaleY) - 1;

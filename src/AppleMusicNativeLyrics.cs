@@ -377,6 +377,7 @@ namespace AMLyrics {
     string rom = baseParts[i][1];
     string trans = baseParts[i][2];
     string lineText = origText;
+    bool replacedWithHangul = false;
 
     MatchedNative match;
     if (baseToNative.TryGetValue(i, out match)) {
@@ -387,6 +388,7 @@ namespace AMLyrics {
 
      if (baseWasRomanized && KoreanRomanizer.ContainsHangul(cleanNative)) {
       lineText = cleanNative;
+      replacedWithHangul = true;
       receivedNew = true;
       rom = !string.IsNullOrEmpty(nRom)
        ? nRom
@@ -419,7 +421,15 @@ namespace AMLyrics {
      }
     }
 
-    enrichedLines.Add(new LyricLine(ts, lineText, trans, rom));
+    var enrichedLine = new LyricLine(ts, lineText, trans, rom);
+    if (!replacedWithHangul && origLine != null && origLine.HasWordTiming) {
+     for (int w = 0; w < origLine.Words.Count; w++) {
+      if (origLine.Words[w] != null) {
+       enrichedLine.Words.Add(origLine.Words[w].Clone());
+      }
+     }
+    }
+    enrichedLines.Add(enrichedLine);
    }
 
    if (!receivedNew && !baseHadAny) return null;
@@ -432,6 +442,7 @@ namespace AMLyrics {
 
    return new LyricDocument {
     Source = source,
+    ProviderId = baseDoc.ProviderId ?? "",
     IsSynchronized = baseDoc.IsSynchronized,
     Lines = enrichedLines
    };

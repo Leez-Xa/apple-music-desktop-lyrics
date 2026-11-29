@@ -166,6 +166,8 @@ class OnlineTests {
     Check(singleDoc != null && singleDoc.Lines[0].Text == "Version A" && singleState.HasSearchedAll && singleState.TotalCount == 1,
      "Candidates: single-candidate track remains stable after SwitchCandidateAsync");
    }
+  await RunMultiSourceTests();
+
   handler = new Handler((request, token) => {
    var response = new HttpResponseMessage((HttpStatusCode)429);
    response.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.FromSeconds(1));
@@ -178,6 +180,145 @@ class OnlineTests {
    }
    Check(handler.Count == 1, "Rate limit: Retry-After blocks a second request");
   }
+ }
+ static async Task RunMultiSourceTests() {
+  var song = new TrackSnapshot { SourceAppId = "AppleMusic", Title = "七里香", Artist = "周杰伦", Album = "七里香", DurationSeconds = 299 };
+  string qrcInner = "[1000,2000]窗(1000,400)外(1400,600)麻(2000,500)雀(2500,500)";
+  string qrcXmlPayload = "<?xml version=\"1.0\" encoding=\"utf-8\"?><QrcInfos><LyricInfo><Lyric_1 LyricType=\"1\" LyricContent=\"" + qrcInner + "\"/></LyricInfo></QrcInfos>";
+  string qrcHex = QrcParser.EncryptHexForTest(qrcXmlPayload);
+  var qqHandler = new Handler((request, token) => {
+   string abs = request.RequestUri.AbsolutePath;
+   if (abs.Contains("client_search_cp")) {
+    return Task.FromResult(Json(new {
+     data = new {
+      song = new {
+       list = new object[] {
+        new { songid = 99901, songmid = "wrongmid", songname = "七里香 (Live)", interval = 350, albumname = "Live", singer = new[] { new { name = "周杰伦" } } },
+        new { songid = 12345, songmid = "001qrx", songname = "七里香", interval = 299, albumname = "七里香", singer = new[] { new { name = "周杰伦" } } }
+       }
+      }
+     }
+    }));
+   }
+   if (abs.Contains("lyric_download.fcg")) {
+    string xml = "<root><content><![CDATA[" + qrcHex + "]]></content><contentts><![CDATA[[00:01.00]Sparrow outside the window]]></contentts><contentroma></contentroma></root>";
+    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(xml, System.Text.Encoding.UTF8, "application/xml") });
+   }
+   return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+  });
+
+  var neHandler = new Handler((request, token) => {
+   string abs = request.RequestUri.AbsolutePath;
+   if (abs.Contains("search/get")) {
+    return Task.FromResult(Json(new {
+     result = new {
+      songs = new object[] {
+       new { id = 88801, name = "七里香", duration = 299000, album = new { name = "七里香" }, artists = new[] { new { name = "周杰伦" } } }
+      }
+     }
+    }));
+   }
+   if (abs.Contains("song/lyric")) {
+    return Task.FromResult(Json(new {
+     yrc = new { lyric = "[1000,2000](1000,500,0)窗(1500,500,0)外(2000,500,0)的(2500,500,0)麻(3000,500,0)雀" },
+     tlyric = new { lyric = "[00:01.00]Outside sparrow" },
+     romalrc = new { lyric = "[00:01.00]chuang wai" }
+    }));
+   }
+   return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+  });
+
+  var lrclibHandler = new Handler((request, token) => Task.FromResult(
+   Json(new LrclibRecord {
+    id = 77701,
+    trackName = "七里香",
+    artistName = "周杰伦",
+    albumName = "七里香",
+    duration = 299,
+    syncedLyrics = "[00:01.00]窗外的麻雀 (LRCLIB 逐行)"
+   })));
+
+  using (var qq = new QqMusicLyricsProvider(qqHandler))
+  using (var ne = new NetEaseLyricsProvider(neHandler))
+  using (var lrc = new LrclibOnlineSourceAdapter(new LrclibLyricsProvider(lrclibHandler), true))
+  using (var multi = new MultiSourceLyricsProvider(new IOnlineLyricsSource[] { qq, ne, lrc }, TimeSpan.FromSeconds(5))) {
+   var doc1 = await multi.GetAsync(song, CancellationToken.None);
+   var state1 = multi.ReadCandidateState(song);
+   Check(doc1 != null && doc1.ProviderId == "qq" && doc1.IsWordSynchronized &&
+    doc1.Lines[0].Translation == "Sparrow outside the window" &&
+    doc1.Source.Contains("QQ 音乐（逐字）") && doc1.Source.Contains("版本 1/3") &&
+    state1.TotalCount == 3 && state1.CurrentIndex == 0 && state1.HasSearchedAll,
+    "MultiSource: selects QQ QRC word-synced Top 1 first with 3-source candidate state 1/3");
+
+   var doc2 = await multi.SwitchCandidateAsync(song, CancellationToken.None);
+   var state2 = multi.ReadCandidateState(song);
+   Check(doc2 != null && doc2.ProviderId == "netease" && doc2.IsWordSynchronized &&
+    doc2.Lines[0].Romanization == "chuang wai" &&
+    doc2.Source.Contains("网易云音乐（逐字）") && doc2.Source.Contains("版本 2/3") &&
+    state2.CurrentIndex == 1 && state2.TotalCount == 3,
+    "MultiSource: SwitchCandidateAsync cycles cleanly to NetEase YRC 2/3");
+
+   var doc3 = await multi.SwitchCandidateAsync(song, CancellationToken.None);
+   Check(doc3 != null && doc3.ProviderId == "lrclib" && !doc3.IsWordSynchronized &&
+    doc3.Source.Contains("LRCLIB（逐行）") && doc3.Source.Contains("版本 3/3"),
+    "MultiSource: SwitchCandidateAsync cycles to LRCLIB line-synced 3/3");
+
+   var docWrap = await multi.SwitchCandidateAsync(song, CancellationToken.None);
+   Check(docWrap != null && docWrap.ProviderId == "qq" && docWrap.Source.Contains("版本 1/3"),
+    "MultiSource: SwitchCandidateAsync wraps back to 1/3");
+
+   multi.SetPreferredSource(song.Key, "netease");
+   multi.Invalidate(song);
+   var restored = await multi.GetAsync(song, CancellationToken.None);
+   Check(restored != null && restored.ProviderId == "netease" && restored.Source.Contains("版本 2/3"),
+    "MultiSource: PreferredSources restores user-chosen source after cache invalidation");
+  }
+
+  var slowFailingSource = new StubOnlineSource("qq", "QQ 音乐", async (t, ct) => {
+   await Task.Delay(5000, ct);
+   return null;
+  });
+  var okNetEase = new StubOnlineSource("netease", "网易云音乐", (t, ct) => {
+   var d = YrcParser.Parse("[1000,1000](1000,500,0)测(1500,500,0)试", "");
+   d.ProviderId = "netease";
+   return Task.FromResult(d);
+  });
+  var okLrclib = new StubOnlineSource("lrclib", "LRCLIB", (t, ct) => {
+   var d = LrcParser.Parse("[00:01.00]测试行", "");
+   d.ProviderId = "lrclib";
+   return Task.FromResult(d);
+  });
+  using (var twoHit = new MultiSourceLyricsProvider(new IOnlineLyricsSource[] { slowFailingSource, okNetEase, okLrclib }, TimeSpan.FromMilliseconds(150))) {
+   var d = await twoHit.GetAsync(song, CancellationToken.None);
+   var s = twoHit.ReadCandidateState(song);
+   Check(d != null && d.ProviderId == "netease" && s.TotalCount == 2 && d.Source.Contains("版本 1/2"),
+    "MultiSource: isolates timed-out source and exposes exact 1/2 count without padding");
+  }
+
+  var singleHit = new StubOnlineSource("lrclib", "LRCLIB", (t, ct) => {
+   var d = LrcParser.Parse("[00:01.00]单源结果", "");
+   d.ProviderId = "lrclib";
+   return Task.FromResult(d);
+  });
+  var throwingHit = new StubOnlineSource("qq", "QQ 音乐", (t, ct) => { throw new HttpRequestException("mock error"); });
+  using (var oneHit = new MultiSourceLyricsProvider(new IOnlineLyricsSource[] { throwingHit, singleHit }, TimeSpan.FromSeconds(2))) {
+   var d = await oneHit.GetAsync(song, CancellationToken.None);
+   var s = oneHit.ReadCandidateState(song);
+   Check(d != null && d.ProviderId == "lrclib" && s.TotalCount == 1 && s.HasSearchedAll && !d.Source.Contains("版本 "),
+    "MultiSource: isolates source exception and reports TotalCount=1 when only 1 source hits");
+  }
+ }
+ sealed class StubOnlineSource : IOnlineLyricsSource {
+  readonly Func<TrackSnapshot, CancellationToken, Task<LyricDocument>> fn;
+  public string ProviderId { get; private set; }
+  public string DisplayName { get; private set; }
+  public StubOnlineSource(string providerId, string displayName, Func<TrackSnapshot, CancellationToken, Task<LyricDocument>> fn) {
+   ProviderId = providerId;
+   DisplayName = displayName;
+   this.fn = fn;
+  }
+  public Task<LyricDocument> FetchBestAsync(TrackSnapshot track, CancellationToken cancellationToken) { return fn(track, cancellationToken); }
+  public void Dispose() { }
  }
  class Handler : HttpMessageHandler {
   public Func<HttpRequestMessage,CancellationToken,Task<HttpResponseMessage>> Callback;

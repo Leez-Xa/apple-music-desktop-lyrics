@@ -21,7 +21,7 @@ namespace AMLyrics {
   readonly IMediaSource media;
   readonly LocalLyricsProvider local;
   readonly LyricSession lyrics;
-  readonly LrclibLyricsProvider online;
+  readonly MultiSourceLyricsProvider online;
   readonly AppleMusicNativeLyricsService nativeLyrics;
   readonly LyricTiming timing = new LyricTiming();
   readonly LyricsDisplaySettings displaySettings = new LyricsDisplaySettings();
@@ -35,11 +35,12 @@ namespace AMLyrics {
   bool startupInitialized;
   bool applyingPreferences;
   bool threeTrackActive;
+  bool lastTrackIsPlaying;
   string configurationNotice = string.Empty;
   string hotkeyNotice = string.Empty;
   string currentTrackHeading = "Apple Music 桌面歌词";
   string currentStatusText = "等待播放";
-  string currentSourceText = "自动歌词 · LRCLIB";
+  string currentSourceText = "自动歌词 · 多源优选";
   string currentDetailNotice = string.Empty;
   string currentTimingLabel = "默认";
   string currentLanguageStatus = string.Empty;
@@ -85,7 +86,7 @@ namespace AMLyrics {
    userEnabled = smoke || !autoLaunch;
    preferencesStore = new LyricsPreferencesStore(settingsPath);
    this.media = media; this.local = local;
-   online = media is TestMediaSource ? null : new LrclibLyricsProvider();
+   online = media is TestMediaSource ? null : new MultiSourceLyricsProvider();
    nativeLyrics = media is TestMediaSource ? null : new AppleMusicNativeLyricsService();
    lyrics = new LyricSession(online == null ? new LyricsProviders(local) : new LyricsProviders(local, online));
    displaySettings.Normalize();
@@ -115,13 +116,16 @@ namespace AMLyrics {
     SavePreferences();
    };
 
+   current.IsPrimaryTrack = true;
+   next.IsPrimaryTrack = false;
+   third.IsPrimaryTrack = false;
    current.ForegroundBrush = Ink; current.LyricsFontWeight = FontWeights.SemiBold;
    next.ForegroundBrush = Muted;
    third.ForegroundBrush = Muted;
    third.Visibility = Visibility.Collapsed;
-   current.Text = "等待 Apple Music";
-   next.Text = "播放歌曲后，在这里显示歌词";
-   third.Text = "";
+   current.SetLyricLine("等待 Apple Music", null);
+   next.SetLyricLine("播放歌曲后，在这里显示歌词", null);
+   third.SetLyricLine("", null);
    AutomationProperties.SetName(current, "当前歌词或状态");
    AutomationProperties.SetName(next, "下一句歌词或说明");
    AutomationProperties.SetName(third, "第三轨翻译歌词");
@@ -451,6 +455,13 @@ namespace AMLyrics {
    next.Margin = new Thickness(0, gap, 0, 0);
    third.Margin = new Thickness(0, gap, 0, 0);
   }
+  static Color ReadColorOrDefault(string hex, Color fallback) {
+   try {
+    object converted = ColorConverter.ConvertFromString(hex);
+    if (converted is Color) return (Color)converted;
+   } catch (Exception) { }
+   return fallback;
+  }
   void ApplyDisplaySettings() {
    displaySettings.Normalize(); lyricSize = LyricsLayoutMetrics.ClampFontSize(displaySettings.FontSize);
    current.RequestedFontSize = lyricSize;
@@ -461,13 +472,21 @@ namespace AMLyrics {
    Brush foreground;
    try { foreground = Brush(displaySettings.ForegroundHex); } catch (Exception) { foreground = Ink; }
    Brush stroke;
-   try { stroke = Brush(displaySettings.StrokeHex); } catch (Exception) { stroke = Brush("#0F0F12"); }
+   try { stroke = Brush(displaySettings.StrokeHex); } catch (Exception) { stroke = Brush("#140B24"); }
+   Color highlightStart = ReadColorOrDefault(displaySettings.HighlightStartHex, Color.FromRgb(0xFF, 0x2A, 0x85));
+   Color highlightEnd = ReadColorOrDefault(displaySettings.HighlightEndHex, Color.FromRgb(0x00, 0xF0, 0xFF));
    FontFamily family;
    try { family = new FontFamily(displaySettings.FontFamilyName); } catch (Exception) { family = new FontFamily("Segoe UI"); }
    FontWeight weight = FontWeights.Normal;
    if (displaySettings.FontWeightName == "半粗") weight = FontWeights.SemiBold;
    else if (displaySettings.FontWeightName == "粗体") weight = FontWeights.Bold;
-   var secondaryBrush = new SolidColorBrush(Color.FromArgb(190, foreground is SolidColorBrush ? ((SolidColorBrush)foreground).Color.R : (byte)176, foreground is SolidColorBrush ? ((SolidColorBrush)foreground).Color.G : (byte)176, foreground is SolidColorBrush ? ((SolidColorBrush)foreground).Color.B : (byte)184));
+   var secondaryBrush = new SolidColorBrush(Color.FromArgb(195, foreground is SolidColorBrush ? ((SolidColorBrush)foreground).Color.R : (byte)244, foreground is SolidColorBrush ? ((SolidColorBrush)foreground).Color.G : (byte)248, foreground is SolidColorBrush ? ((SolidColorBrush)foreground).Color.B : (byte)255));
+   current.HighlightStartColor = highlightStart;
+   current.HighlightEndColor = highlightEnd;
+   current.WordFloatEnabled = displaySettings.WordFloatEnabled;
+   current.WordGlowEnabled = displaySettings.WordGlowEnabled;
+   next.WordFloatEnabled = false; next.WordGlowEnabled = false;
+   third.WordFloatEnabled = false; third.WordGlowEnabled = false;
    current.ForegroundBrush = foreground; next.ForegroundBrush = secondaryBrush; third.ForegroundBrush = secondaryBrush;
    current.StrokeBrush = stroke; next.StrokeBrush = stroke; third.StrokeBrush = stroke;
    current.StrokeEnabled = displaySettings.StrokeEnabled; next.StrokeEnabled = displaySettings.StrokeEnabled; third.StrokeEnabled = displaySettings.StrokeEnabled;
@@ -475,6 +494,7 @@ namespace AMLyrics {
    current.LyricsFontFamily = family; next.LyricsFontFamily = family; third.LyricsFontFamily = family;
    current.LyricsFontWeight = weight; next.LyricsFontWeight = weight; third.LyricsFontWeight = weight;
    overlayChrome.SetBackdropOpacity(displaySettings.BackgroundOpacity);
+   UpdateTimerInterval(lastTrackIsPlaying, current.HasActiveWordTiming);
   }
   void KeepWindowVisible() {
    if (double.IsNaN(Left) || double.IsNaN(Top) || double.IsNaN(Width) || ActualHeight <= 0) return;
@@ -508,7 +528,8 @@ namespace AMLyrics {
    return new LyricsWindowPreferences {
     Enabled = userEnabled, Locked = overlayChrome.IsLocked, Width = Width, Left = Left, Top = Top,
     ScreenDeviceName = CurrentScreenDeviceName(), Display = displaySettings.Clone(), TimingOffsets = timing.ReadOffsets(),
-    PreferredLrclibIds = online == null ? new System.Collections.Generic.Dictionary<string,int>() : online.ReadPreferredIds()
+    PreferredLrclibIds = (online != null && online.LrclibProvider != null) ? online.LrclibProvider.ReadPreferredIds() : new System.Collections.Generic.Dictionary<string,int>(),
+    PreferredSources = online != null ? online.ReadPreferredSources() : new System.Collections.Generic.Dictionary<string,string>()
    };
   }
   internal void ApplyPreferencesFromPersistence(LyricsWindowPreferences preferences, bool applyVisibility = true) {
@@ -516,7 +537,10 @@ namespace AMLyrics {
    var copy = preferences.Clone(); copy.Normalize();
    userEnabled = copy.Enabled;
    timing.LoadOffsets(copy.TimingOffsets);
-   if (online != null) online.LoadPreferredIds(copy.PreferredLrclibIds);
+   if (online != null) {
+    if (online.LrclibProvider != null) online.LrclibProvider.LoadPreferredIds(copy.PreferredLrclibIds);
+    online.LoadPreferredSources(copy.PreferredSources);
+   }
    Width = copy.Width;
    bool hasLeft = !double.IsNaN(copy.Left);
    bool hasTop = !double.IsNaN(copy.Top);
@@ -535,6 +559,9 @@ namespace AMLyrics {
   }
   static void CopyDisplaySettings(LyricsDisplaySettings source, LyricsDisplaySettings target) {
    target.FontSize = source.FontSize;
+   target.ColorPresetName = source.ColorPresetName;
+   target.HighlightStartHex = source.HighlightStartHex;
+   target.HighlightEndHex = source.HighlightEndHex;
    target.ForegroundHex = source.ForegroundHex;
    target.FontFamilyName = source.FontFamilyName;
    target.FontWeightName = source.FontWeightName;
@@ -543,6 +570,9 @@ namespace AMLyrics {
    target.StrokeEnabled = source.StrokeEnabled;
    target.ShadowEnabled = source.ShadowEnabled;
    target.AnimateLongLines = source.AnimateLongLines;
+   target.WordFloatEnabled = source.WordFloatEnabled;
+   target.WordGlowEnabled = source.WordGlowEnabled;
+   target.AnimationFps = source.AnimationFps;
    target.ShowTranslation = source.ShowTranslation;
    target.ShowRomanization = source.ShowRomanization;
    target.CustomColors = LyricsDisplaySettings.NormalizeCustomColors(source.CustomColors);

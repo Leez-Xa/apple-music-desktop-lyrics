@@ -32,10 +32,14 @@ namespace AMLyrics {
   }
  }
  public sealed class LyricsSettingsPanel : Border {
+  const string Fps60Label = "60 帧 (丝滑)";
+  const string Fps30Label = "30 帧 (省电)";
+
   sealed class ColorField {
    internal string Label;
    internal TextBox Box;
    internal Border Swatch;
+   internal Button PickerButton;
    internal string DefaultHex;
    internal string Hex;
    internal Color Color;
@@ -57,8 +61,14 @@ namespace AMLyrics {
   readonly CheckBox animateCheckBox;
   readonly CheckBox strokeCheckBox;
   readonly CheckBox shadowCheckBox;
+  readonly CheckBox wordFloatCheckBox;
+  readonly CheckBox wordGlowCheckBox;
   readonly ComboBox fontFamilyCombo;
   readonly ComboBox fontWeightCombo;
+  readonly ComboBox colorPresetCombo;
+  readonly ComboBox animationFpsCombo;
+  readonly ColorField highlightStartColor;
+  readonly ColorField highlightEndColor;
   readonly ColorField foregroundColor;
   readonly ColorField strokeColor;
   readonly TextBlock sourceText;
@@ -81,6 +91,7 @@ namespace AMLyrics {
   readonly Action resetTiming;
   readonly Action switchVersion;
   bool applyingAppearance;
+  bool syncingColorPreset;
   internal const double PopupGapDip = 8;
   bool colorDialogOpen;
 
@@ -94,13 +105,13 @@ namespace AMLyrics {
    this.retry = retry; this.import = import; this.adjustTiming = adjustTiming; this.resetTiming = resetTiming; this.switchVersion = switchVersion;
    Background = Brushes.Transparent;
    BorderThickness = new Thickness(0); Padding = new Thickness(0);
-   Width = 432; MinWidth = 432; MaxWidth = 432; Height = 472; MinHeight = 472; MaxHeight = 472;
+   Width = 476; MinWidth = 476; MaxWidth = 476; Height = Double.NaN; MinHeight = 0; MaxHeight = Double.PositiveInfinity;
    HorizontalAlignment = HorizontalAlignment.Right; VerticalAlignment = VerticalAlignment.Top;
    Focusable = true;
    AutomationProperties.SetName(this, "歌词设置面板");
 
    surface = new Border {
-    Width = Width, Height = Height, Background = Brushes.White,
+    Width = 476, Height = Double.NaN, Background = Brushes.White,
     BorderBrush = new SolidColorBrush(Color.FromRgb(190, 193, 202)), BorderThickness = new Thickness(1),
     CornerRadius = new CornerRadius(10), Padding = new Thickness(14), SnapsToDevicePixels = true
    };
@@ -108,17 +119,18 @@ namespace AMLyrics {
     Child = surface, PlacementTarget = this, Placement = PlacementMode.Custom, CustomPopupPlacementCallback = PlacePopup,
     HorizontalOffset = 0, VerticalOffset = 0, StaysOpen = true, AllowsTransparency = true, Focusable = false
    };
-   Grid host = new Grid { Width = Width, Height = Height, IsHitTestVisible = false };
+   Grid host = new Grid { Width = Width, Height = 0, IsHitTestVisible = false };
    host.Children.Add(popup);
    Child = host;
    IsVisibleChanged += (s, e) => { if (popup != null) popup.IsOpen = IsVisible; };
+   surface.SizeChanged += (s, e) => { if (popup != null && popup.IsOpen) RepositionPopup(); };
 
    Grid root = new Grid();
    root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-   root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+   root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
    surface.Child = root;
 
-   DockPanel header = new DockPanel { LastChildFill = true, Margin = new Thickness(0, 0, 0, 10) };
+   DockPanel header = new DockPanel { LastChildFill = true, Margin = new Thickness(0, 0, 0, 8) };
    TextBlock title = new TextBlock {
     Text = "歌词设置", FontSize = 16, FontWeight = FontWeights.SemiBold, Foreground = new SolidColorBrush(Color.FromRgb(28, 29, 34)),
     VerticalAlignment = VerticalAlignment.Center
@@ -133,24 +145,81 @@ namespace AMLyrics {
     BorderThickness = new Thickness(1), ItemContainerStyle = CreateTabItemStyle()
    };
    AutomationProperties.SetName(sectionTabs, "歌词设置分组");
+   sectionTabs.SelectionChanged += (s, e) => {
+    if (e.Source == sectionTabs && popup != null && popup.IsOpen) RepositionPopup();
+   };
    Grid.SetRow(sectionTabs, 1); root.Children.Add(sectionTabs);
 
-   displayGroup = AddGroup("显示");
-   fontSizeSlider = AddSlider(displayGroup, "字号", LyricsLayoutMetrics.MinimumFontSize, LyricsLayoutMetrics.MaximumFontSize, LyricsLayoutMetrics.DefaultFontSize, "歌词字号");
-   StackPanel fontSizeButtons = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 5) };
-   fontSizeButtons.Children.Add(MakeButton("A−", "减小歌词字号", delegate { fontSizeSlider.Value = Math.Max(fontSizeSlider.Minimum, fontSizeSlider.Value - 1); }));
-   fontSizeButtons.Children.Add(MakeButton("A＋", "增大歌词字号", delegate { fontSizeSlider.Value = Math.Min(fontSizeSlider.Maximum, fontSizeSlider.Value + 1); }));
-   displayGroup.Children.Add(fontSizeButtons);
+   displayGroup = new StackPanel { Margin = new Thickness(8, 4, 8, 6) };
+   AddSectionHeading(displayGroup, "字号与排版", new Thickness(0, 2, 0, 4));
+   fontSizeSlider = AddFontSizeRow(displayGroup);
 
-   fontFamilyCombo = AddComboBox(displayGroup, "字体样式", new[] { "Segoe UI", "Microsoft YaHei UI", "微软雅黑", "等线" }, "歌词字体样式");
-   fontWeightCombo = AddComboBox(displayGroup, "字体粗细", new[] { "常规", "半粗", "粗体" }, "歌词字体粗细");
-   foregroundColor = AddColorBox(displayGroup, "字体颜色", "#FFF7FA", "歌词字体颜色（HEX）");
-   strokeCheckBox = AddCheckBox(displayGroup, "文字描边", true, "使用文字描边提升可读性");
-   strokeColor = AddColorBox(displayGroup, "描边颜色", "#0F0F12", "歌词描边颜色（HEX）");
-   shadowCheckBox = AddCheckBox(displayGroup, "文字阴影", true, "使用轻阴影提升可读性");
+   Grid fontRow = new Grid { Margin = new Thickness(0, 2, 0, 4) };
+   fontRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+   fontRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+   fontRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+   fontFamilyCombo = CreateInlineComboBox(fontRow, 0, "字体样式", new[] { "Segoe UI", "Microsoft YaHei UI", "微软雅黑", "等线" }, "歌词字体样式", 56);
+   fontWeightCombo = CreateInlineComboBox(fontRow, 2, "字体粗细", new[] { "常规", "半粗", "粗体" }, "歌词字体粗细", 56);
+   displayGroup.Children.Add(fontRow);
+
    opacitySlider = AddSlider(displayGroup, "背景透明度", 0, 1, 0, "歌词背景透明度");
    opacitySlider.SmallChange = 0.05; opacitySlider.LargeChange = 0.1;
-   animateCheckBox = AddCheckBox(displayGroup, "长句平滑横向展示", true, "超长歌词允许横向展示");
+
+   AddSectionHeading(displayGroup, "配色与渐变", new Thickness(0, 8, 0, 4));
+   colorPresetCombo = AddComboBox(displayGroup, "配色方案", LyricsColorPresets.PresetNames, "歌词配色方案", 70, false);
+   colorPresetCombo.SelectionChanged += (s, e) => OnColorPresetChanged();
+
+   Grid colorGrid = new Grid { Margin = new Thickness(0, 2, 0, 4) };
+   colorGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+   colorGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+   colorGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+   colorGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+   colorGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+   highlightStartColor = CreateColorFieldCell(colorGrid, 0, 0, "已唱主色", "#FF2A85", "已唱主色（HEX）", null);
+   highlightEndColor = CreateColorFieldCell(colorGrid, 0, 2, "已唱渐变", "#00F0FF", "已唱渐变（HEX）", null);
+   foregroundColor = CreateColorFieldCell(colorGrid, 1, 0, "未唱颜色", "#F4F8FF", "歌词字体颜色（HEX）", null);
+   strokeCheckBox = CreateBareCheckBox("文字描边", true, "使用文字描边提升可读性");
+   strokeCheckBox.Margin = new Thickness(0, 0, 6, 3);
+   strokeCheckBox.Checked += (s, e) => { UpdateStrokeFieldState(); RaiseAppearanceChanged(); };
+   strokeCheckBox.Unchecked += (s, e) => { UpdateStrokeFieldState(); RaiseAppearanceChanged(); };
+   strokeColor = CreateColorFieldCell(colorGrid, 1, 2, "描边颜色", "#140B24", "歌词描边颜色（HEX）", strokeCheckBox);
+   displayGroup.Children.Add(colorGrid);
+   UpdateStrokeFieldState();
+
+   Grid effectHeader = new Grid { Margin = new Thickness(0, 8, 0, 4) };
+   effectHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+   effectHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+   TextBlock effectHeading = CreateSectionHeadingText("逐字动效与渲染");
+   effectHeading.VerticalAlignment = VerticalAlignment.Center;
+   effectHeader.Children.Add(effectHeading);
+   StackPanel fpsPanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+   fpsPanel.Children.Add(new TextBlock {
+    Text = "动效帧率", Foreground = new SolidColorBrush(Color.FromRgb(31, 32, 38)),
+    VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0), FontSize = 12
+   });
+   animationFpsCombo = new ComboBox {
+    ItemsSource = new[] { Fps60Label, Fps30Label }, SelectedIndex = 0, MinHeight = 26, MinWidth = 112,
+    Style = CreateComboBoxStyle(), ItemContainerStyle = CreateComboBoxItemStyle()
+   };
+   AutomationProperties.SetName(animationFpsCombo, "动效帧率");
+   animationFpsCombo.SelectionChanged += (s, e) => RaiseAppearanceChanged();
+   fpsPanel.Children.Add(animationFpsCombo);
+   Grid.SetColumn(fpsPanel, 1);
+   effectHeader.Children.Add(fpsPanel);
+   displayGroup.Children.Add(effectHeader);
+
+   Grid effectGrid = new Grid { Margin = new Thickness(0, 0, 0, 2) };
+   effectGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+   effectGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+   effectGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+   effectGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+   effectGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+   shadowCheckBox = AddGridCheckBox(effectGrid, 0, 0, "文字阴影", true, "使用轻阴影提升可读性");
+   animateCheckBox = AddGridCheckBox(effectGrid, 0, 2, "长句平滑横向展示", true, "超长歌词允许横向展示");
+   wordFloatCheckBox = AddGridCheckBox(effectGrid, 1, 0, "逐字微上浮", false, "当前正在唱的字词微幅上浮");
+   wordGlowCheckBox = AddGridCheckBox(effectGrid, 1, 2, "已唱霓虹辉光", false, "为已唱区域叠加柔和辉光");
+   displayGroup.Children.Add(effectGrid);
 
    lyricsGroup = AddGroup("歌词");
    sourceText = new TextBlock { Foreground = new SolidColorBrush(Color.FromRgb(31, 32, 38)), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 4) };
@@ -159,8 +228,8 @@ namespace AMLyrics {
    lyricsGroup.Children.Add(sourceText); lyricsGroup.Children.Add(detailText);
    StackPanel lyricsButtons = new StackPanel { Orientation = Orientation.Horizontal };
    retryButton = MakeButton("重试", "重新获取歌词", delegate { if (retry != null) retry(); });
-   switchVersionButton = MakeButton("换一版歌词", "切换当前歌曲的其他 LRCLIB 歌词版本", delegate { if (this.switchVersion != null) this.switchVersion(); });
-   importButton = MakeButton("本地备用", "导入本地 LRC 或 TXT 歌词", delegate { if (import != null) import(); });
+   switchVersionButton = MakeButton("换一版歌词", "在当前歌曲的不同词源最佳版本间切换", delegate { if (this.switchVersion != null) this.switchVersion(); });
+   importButton = MakeButton("本地备用", "导入本地歌词（*.lrc;*.yrc;*.qrc;*.ttml;*.txt）", delegate { if (import != null) import(); });
    lyricsButtons.Children.Add(retryButton); lyricsButtons.Children.Add(switchVersionButton); lyricsButtons.Children.Add(importButton); lyricsGroup.Children.Add(lyricsButtons);
    translationCheckBox = AddCheckBox(lyricsGroup, "显示翻译", false, "显示歌词翻译");
    romanizationCheckBox = AddCheckBox(lyricsGroup, "显示音译", false, "显示歌词音译");
@@ -222,6 +291,14 @@ namespace AMLyrics {
   public string LanguageStatusText { get { return languageAvailabilityText.Text; } }
   public TextBox ForegroundColorBox { get { return foregroundColor.Box; } }
   public TextBox StrokeColorBox { get { return strokeColor.Box; } }
+  internal ComboBox ColorPresetCombo { get { return colorPresetCombo; } }
+  internal TextBox HighlightStartColorBox { get { return highlightStartColor.Box; } }
+  internal TextBox HighlightEndColorBox { get { return highlightEndColor.Box; } }
+  internal CheckBox StrokeCheckBox { get { return strokeCheckBox; } }
+  internal Button StrokeColorPickerButton { get { return strokeColor.PickerButton; } }
+  internal CheckBox WordFloatCheckBox { get { return wordFloatCheckBox; } }
+  internal CheckBox WordGlowCheckBox { get { return wordGlowCheckBox; } }
+  internal ComboBox AnimationFpsCombo { get { return animationFpsCombo; } }
   internal Border PopupSurface { get { return surface; } }
   internal UIElement AnchorTarget {
    get { return popup.PlacementTarget; }
@@ -276,12 +353,18 @@ namespace AMLyrics {
     FontSize = fontSizeSlider.Value,
     FontFamilyName = fontFamilyCombo.SelectedItem as string,
     FontWeightName = fontWeightCombo.SelectedItem as string,
+    ColorPresetName = colorPresetCombo.SelectedItem as string,
+    HighlightStartHex = highlightStartColor.Hex,
+    HighlightEndHex = highlightEndColor.Hex,
     ForegroundHex = foregroundColor.Hex,
     StrokeHex = strokeColor.Hex,
     BackgroundOpacity = opacitySlider.Value,
     StrokeEnabled = strokeCheckBox.IsChecked == true,
     ShadowEnabled = shadowCheckBox.IsChecked == true,
     AnimateLongLines = animateCheckBox.IsChecked == true,
+    WordFloatEnabled = wordFloatCheckBox.IsChecked == true,
+    WordGlowEnabled = wordGlowCheckBox.IsChecked == true,
+    AnimationFps = string.Equals(animationFpsCombo.SelectedItem as string, Fps30Label, StringComparison.Ordinal) ? 30 : 60,
     ShowTranslation = translationCheckBox.IsChecked == true,
     ShowRomanization = romanizationCheckBox.IsChecked == true,
     CustomColors = LyricsDisplaySettings.NormalizeCustomColors(customColors)
@@ -292,55 +375,164 @@ namespace AMLyrics {
   public void Apply(LyricsDisplaySettings settings, string source, string detail, string timingSummary, bool canRetry, bool canImport, bool canAdjustTiming, string languageStatus = null, bool canSwitchVersion = false, string switchVersionLabel = null) {
    settings = settings == null ? new LyricsDisplaySettings() : settings.Clone(); settings.Normalize();
    if (!colorDialogOpen && !IsKeyboardFocusWithin && !surface.IsKeyboardFocusWithin) ApplyAppearance(settings);
-   sourceText.Text = string.IsNullOrWhiteSpace(source) ? "歌词来源：未选择" : "歌词来源：" + source;
-   detailText.Text = string.IsNullOrWhiteSpace(detail) ? "状态：暂无详细信息" : detail;
-   timingStatusText.Text = string.IsNullOrWhiteSpace(timingSummary) ? "当前歌曲校时：默认（0.0 秒）" : "当前歌曲校时：" + timingSummary;
-   languageAvailabilityText.Text = string.IsNullOrWhiteSpace(languageStatus) ? "翻译/音译：随 Apple Music 原生歌词或双语 LRC 自动识别" : languageStatus;
-   retryButton.IsEnabled = canRetry; importButton.IsEnabled = canImport;
-   switchVersionButton.IsEnabled = canSwitchVersion;
-   switchVersionButton.Content = string.IsNullOrWhiteSpace(switchVersionLabel) ? "换一版歌词" : switchVersionLabel;
-   earlierLargeButton.IsEnabled = canAdjustTiming; earlierSmallButton.IsEnabled = canAdjustTiming;
-   laterSmallButton.IsEnabled = canAdjustTiming; laterLargeButton.IsEnabled = canAdjustTiming;
-   resetTimingButton.IsEnabled = canAdjustTiming;
+   string nextSource = string.IsNullOrWhiteSpace(source) ? "歌词来源：未选择" : "歌词来源：" + source;
+   string nextDetail = string.IsNullOrWhiteSpace(detail) ? "状态：暂无详细信息" : detail;
+   string nextTiming = string.IsNullOrWhiteSpace(timingSummary) ? "当前歌曲校时：默认（0.0 秒）" : "当前歌曲校时：" + timingSummary;
+   string nextLanguage = string.IsNullOrWhiteSpace(languageStatus) ? "翻译/音译：随 Apple Music 原生歌词或双语 LRC 自动识别" : languageStatus;
+   string nextSwitchLabel = string.IsNullOrWhiteSpace(switchVersionLabel) ? "换一版歌词" : switchVersionLabel;
+   if (sourceText.Text != nextSource) sourceText.Text = nextSource;
+   if (detailText.Text != nextDetail) detailText.Text = nextDetail;
+   if (timingStatusText.Text != nextTiming) timingStatusText.Text = nextTiming;
+   if (languageAvailabilityText.Text != nextLanguage) languageAvailabilityText.Text = nextLanguage;
+   if (retryButton.IsEnabled != canRetry) retryButton.IsEnabled = canRetry;
+   if (importButton.IsEnabled != canImport) importButton.IsEnabled = canImport;
+   if (switchVersionButton.IsEnabled != canSwitchVersion) switchVersionButton.IsEnabled = canSwitchVersion;
+   if (!Equals(switchVersionButton.Content, nextSwitchLabel)) switchVersionButton.Content = nextSwitchLabel;
+   if (earlierLargeButton.IsEnabled != canAdjustTiming) earlierLargeButton.IsEnabled = canAdjustTiming;
+   if (earlierSmallButton.IsEnabled != canAdjustTiming) earlierSmallButton.IsEnabled = canAdjustTiming;
+   if (laterSmallButton.IsEnabled != canAdjustTiming) laterSmallButton.IsEnabled = canAdjustTiming;
+   if (laterLargeButton.IsEnabled != canAdjustTiming) laterLargeButton.IsEnabled = canAdjustTiming;
+   if (resetTimingButton.IsEnabled != canAdjustTiming) resetTimingButton.IsEnabled = canAdjustTiming;
   }
 
   public void ApplyAppearance(LyricsDisplaySettings appearance) {
    appearance = appearance == null ? new LyricsDisplaySettings() : appearance.Clone(); appearance.Normalize();
    applyingAppearance = true;
    try {
-    fontSizeSlider.Value = appearance.FontSize; opacitySlider.Value = appearance.BackgroundOpacity;
-    ApplyColor(foregroundColor, appearance.ForegroundHex); ApplyColor(strokeColor, appearance.StrokeHex);
+    if (Math.Abs(fontSizeSlider.Value - appearance.FontSize) > 0.0001) fontSizeSlider.Value = appearance.FontSize;
+    if (Math.Abs(opacitySlider.Value - appearance.BackgroundOpacity) > 0.0001) opacitySlider.Value = appearance.BackgroundOpacity;
+    ApplyColor(highlightStartColor, appearance.HighlightStartHex);
+    ApplyColor(highlightEndColor, appearance.HighlightEndHex);
+    ApplyColor(foregroundColor, appearance.ForegroundHex);
+    ApplyColor(strokeColor, appearance.StrokeHex);
     customColors = LyricsDisplaySettings.NormalizeCustomColors(appearance.CustomColors);
-    strokeCheckBox.IsChecked = appearance.StrokeEnabled; shadowCheckBox.IsChecked = appearance.ShadowEnabled; animateCheckBox.IsChecked = appearance.AnimateLongLines;
-    translationCheckBox.IsChecked = appearance.ShowTranslation; romanizationCheckBox.IsChecked = appearance.ShowRomanization;
+    if (strokeCheckBox.IsChecked != appearance.StrokeEnabled) strokeCheckBox.IsChecked = appearance.StrokeEnabled;
+    if (shadowCheckBox.IsChecked != appearance.ShadowEnabled) shadowCheckBox.IsChecked = appearance.ShadowEnabled;
+    if (animateCheckBox.IsChecked != appearance.AnimateLongLines) animateCheckBox.IsChecked = appearance.AnimateLongLines;
+    if (wordFloatCheckBox.IsChecked != appearance.WordFloatEnabled) wordFloatCheckBox.IsChecked = appearance.WordFloatEnabled;
+    if (wordGlowCheckBox.IsChecked != appearance.WordGlowEnabled) wordGlowCheckBox.IsChecked = appearance.WordGlowEnabled;
+    if (translationCheckBox.IsChecked != appearance.ShowTranslation) translationCheckBox.IsChecked = appearance.ShowTranslation;
+    if (romanizationCheckBox.IsChecked != appearance.ShowRomanization) romanizationCheckBox.IsChecked = appearance.ShowRomanization;
+    UpdateStrokeFieldState();
     if (!fontFamilyCombo.Items.Contains(appearance.FontFamilyName)) {
      var families = new List<string>((IEnumerable<string>)fontFamilyCombo.ItemsSource);
      families.Add(appearance.FontFamilyName);
      fontFamilyCombo.ItemsSource = families;
     }
-    SelectItem(fontFamilyCombo, appearance.FontFamilyName); SelectItem(fontWeightCombo, appearance.FontWeightName);
+    SelectItem(fontFamilyCombo, appearance.FontFamilyName);
+    SelectItem(fontWeightCombo, appearance.FontWeightName);
+    SelectItem(animationFpsCombo, appearance.AnimationFps == 30 ? Fps30Label : Fps60Label);
+    SyncColorPresetSelection();
    } finally { applyingAppearance = false; }
   }
 
   public void FocusFirstControl() { fontSizeSlider.Focus(); }
 
+  void OnColorPresetChanged() {
+   if (applyingAppearance || syncingColorPreset) return;
+   LyricsColorPreset preset = LyricsColorPresets.FindByName(colorPresetCombo.SelectedItem as string);
+   if (preset == null) return;
+   applyingAppearance = true;
+   try {
+    ApplyColor(highlightStartColor, preset.HighlightStartHex);
+    ApplyColor(highlightEndColor, preset.HighlightEndHex);
+    ApplyColor(foregroundColor, preset.ForegroundHex);
+    ApplyColor(strokeColor, preset.StrokeHex);
+   } finally {
+    applyingAppearance = false;
+   }
+   RaiseAppearanceChanged();
+  }
+
+  void SyncColorPresetSelection() {
+   string matched = LyricsColorPresets.MatchPresetName(
+    highlightStartColor.Hex,
+    highlightEndColor.Hex,
+    foregroundColor.Hex,
+    strokeColor.Hex);
+   syncingColorPreset = true;
+   try {
+    SelectItem(colorPresetCombo, matched);
+   } finally {
+    syncingColorPreset = false;
+   }
+  }
+
+  void UpdateStrokeFieldState() {
+   bool enabled = strokeCheckBox.IsChecked == true;
+   strokeColor.Box.IsEnabled = enabled;
+   strokeColor.PickerButton.IsEnabled = enabled;
+   strokeColor.Swatch.Opacity = enabled ? 1.0 : 0.45;
+  }
+
   StackPanel AddGroup(string title) {
-   StackPanel group = new StackPanel { Margin = new Thickness(0, 0, 0, 10) };
+   StackPanel group = new StackPanel { Margin = new Thickness(8, 2, 8, 8) };
    TextBlock heading = new TextBlock {
-    Text = title, Foreground = new SolidColorBrush(Color.FromRgb(245, 155, 172)), FontWeight = FontWeights.SemiBold,
-    Margin = new Thickness(0, 8, 0, 6)
+    Text = title, Foreground = new SolidColorBrush(Color.FromRgb(204, 78, 108)), FontWeight = FontWeights.SemiBold,
+    Margin = new Thickness(0, 6, 0, 6)
    };
    AutomationProperties.SetName(heading, title + "设置分组");
    group.Children.Add(heading); return group;
   }
 
+  static TextBlock CreateSectionHeadingText(string title) {
+   return new TextBlock {
+    Text = title,
+    Foreground = new SolidColorBrush(Color.FromRgb(204, 78, 108)),
+    FontWeight = FontWeights.SemiBold,
+    FontSize = 12.5
+   };
+  }
+
+  static void AddSectionHeading(Panel parent, string title, Thickness margin) {
+   TextBlock heading = CreateSectionHeadingText(title);
+   heading.Margin = margin;
+   AutomationProperties.SetName(heading, title + "分组");
+   parent.Children.Add(heading);
+  }
+
+  Slider AddFontSizeRow(Panel parent) {
+   Grid row = new Grid { Margin = new Thickness(0, 2, 0, 4) };
+   row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(70) });
+   row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+   row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(34) });
+   row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+   row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+   row.Children.Add(new TextBlock { Text = "字号", Foreground = new SolidColorBrush(Color.FromRgb(31, 32, 38)), VerticalAlignment = VerticalAlignment.Center });
+   Slider slider = new Slider {
+    Minimum = LyricsLayoutMetrics.MinimumFontSize,
+    Maximum = LyricsLayoutMetrics.MaximumFontSize,
+    Value = LyricsLayoutMetrics.DefaultFontSize,
+    TickFrequency = 1,
+    VerticalAlignment = VerticalAlignment.Center
+   };
+   AutomationProperties.SetName(slider, "歌词字号"); Grid.SetColumn(slider, 1); row.Children.Add(slider);
+   TextBlock valueText = new TextBlock {
+    Foreground = new SolidColorBrush(Color.FromRgb(88, 91, 101)),
+    HorizontalAlignment = HorizontalAlignment.Right,
+    VerticalAlignment = VerticalAlignment.Center,
+    Margin = new Thickness(0, 0, 6, 0)
+   };
+   valueText.Text = FormatSliderValue(slider.Value, slider.Maximum);
+   Grid.SetColumn(valueText, 2); row.Children.Add(valueText);
+   Button dec = MakeButton("A−", "减小歌词字号", delegate { slider.Value = Math.Max(slider.Minimum, slider.Value - 1); });
+   dec.MinHeight = 26; dec.Padding = new Thickness(8, 2, 8, 2); dec.Margin = new Thickness(0, 0, 4, 0);
+   Grid.SetColumn(dec, 3); row.Children.Add(dec);
+   Button inc = MakeButton("A＋", "增大歌词字号", delegate { slider.Value = Math.Min(slider.Maximum, slider.Value + 1); });
+   inc.MinHeight = 26; inc.Padding = new Thickness(8, 2, 8, 2); inc.Margin = new Thickness(0);
+   Grid.SetColumn(inc, 4); row.Children.Add(inc);
+   slider.ValueChanged += (s, e) => { valueText.Text = FormatSliderValue(slider.Value, slider.Maximum); RaiseAppearanceChanged(); };
+   parent.Children.Add(row);
+   return slider;
+  }
+
   Slider AddSlider(Panel parent, string label, double minimum, double maximum, double value, string accessibleName) {
    Grid row = new Grid { Margin = new Thickness(0, 2, 0, 4) };
-   row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(88) });
+   row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(70) });
    row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-   row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(44) });
+   row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(42) });
    row.Children.Add(new TextBlock { Text = label, Foreground = new SolidColorBrush(Color.FromRgb(31, 32, 38)), VerticalAlignment = VerticalAlignment.Center });
-   Slider slider = new Slider { Minimum = minimum, Maximum = maximum, Value = value, TickFrequency = maximum > 2 ? 1 : 0.1 };
+   Slider slider = new Slider { Minimum = minimum, Maximum = maximum, Value = value, TickFrequency = maximum > 2 ? 1 : 0.1, VerticalAlignment = VerticalAlignment.Center };
    AutomationProperties.SetName(slider, accessibleName); Grid.SetColumn(slider, 1); row.Children.Add(slider);
    TextBlock valueText = new TextBlock { Foreground = new SolidColorBrush(Color.FromRgb(88, 91, 101)), HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
    valueText.Text = FormatSliderValue(value, maximum); Grid.SetColumn(valueText, 2); row.Children.Add(valueText);
@@ -348,32 +540,70 @@ namespace AMLyrics {
    parent.Children.Add(row); return slider;
   }
 
-  ComboBox AddComboBox(Panel parent, string label, string[] items, string accessibleName) {
-   Grid row = new Grid { Margin = new Thickness(0, 2, 0, 4) };
-   row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(88) }); row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-   row.Children.Add(new TextBlock { Text = label, Foreground = new SolidColorBrush(Color.FromRgb(31, 32, 38)), VerticalAlignment = VerticalAlignment.Center });
-   ComboBox combo = new ComboBox { ItemsSource = items, SelectedIndex = 0, MinHeight = 28, Style = CreateComboBoxStyle(), ItemContainerStyle = CreateComboBoxItemStyle() };
-   AutomationProperties.SetName(combo, accessibleName); Grid.SetColumn(combo, 1); row.Children.Add(combo); parent.Children.Add(row);
-   combo.SelectionChanged += (s, e) => RaiseAppearanceChanged(); return combo;
+  ComboBox CreateInlineComboBox(Grid parent, int column, string label, IEnumerable<string> items, string accessibleName, double labelWidth) {
+   Grid cell = new Grid();
+   cell.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(labelWidth) });
+   cell.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+   cell.Children.Add(new TextBlock { Text = label, Foreground = new SolidColorBrush(Color.FromRgb(31, 32, 38)), VerticalAlignment = VerticalAlignment.Center });
+   ComboBox combo = new ComboBox { ItemsSource = items, SelectedIndex = 0, MinHeight = 26, Style = CreateComboBoxStyle(), ItemContainerStyle = CreateComboBoxItemStyle() };
+   AutomationProperties.SetName(combo, accessibleName);
+   Grid.SetColumn(combo, 1); cell.Children.Add(combo);
+   combo.SelectionChanged += (s, e) => RaiseAppearanceChanged();
+   Grid.SetColumn(cell, column); parent.Children.Add(cell);
+   return combo;
   }
 
-  ColorField AddColorBox(Panel parent, string label, string value, string accessibleName) {
+  ComboBox AddComboBox(Panel parent, string label, IEnumerable<string> items, string accessibleName, double labelWidth, bool raiseOnSelectionChanged = true) {
    Grid row = new Grid { Margin = new Thickness(0, 2, 0, 4) };
-   row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(88) }); row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-   row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-   row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+   row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(labelWidth) });
+   row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
    row.Children.Add(new TextBlock { Text = label, Foreground = new SolidColorBrush(Color.FromRgb(31, 32, 38)), VerticalAlignment = VerticalAlignment.Center });
+   ComboBox combo = new ComboBox { ItemsSource = items, SelectedIndex = 0, MinHeight = 26, Style = CreateComboBoxStyle(), ItemContainerStyle = CreateComboBoxItemStyle() };
+   AutomationProperties.SetName(combo, accessibleName); Grid.SetColumn(combo, 1); row.Children.Add(combo); parent.Children.Add(row);
+   if (raiseOnSelectionChanged) combo.SelectionChanged += (s, e) => RaiseAppearanceChanged();
+   return combo;
+  }
+
+  ColorField CreateColorFieldCell(Grid grid, int row, int column, string label, string value, string accessibleName, CheckBox headerCheck) {
+   StackPanel cell = new StackPanel { Margin = new Thickness(0, row == 0 ? 0 : 6, 0, 0) };
+   if (headerCheck != null) {
+    StackPanel labelRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 3) };
+    headerCheck.Margin = new Thickness(0, 0, 6, 0);
+    headerCheck.VerticalAlignment = VerticalAlignment.Center;
+    labelRow.Children.Add(headerCheck);
+    labelRow.Children.Add(new TextBlock {
+     Text = label, Foreground = new SolidColorBrush(Color.FromRgb(88, 91, 101)),
+     FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center
+    });
+    cell.Children.Add(labelRow);
+   } else {
+    cell.Children.Add(new TextBlock {
+     Text = label, Foreground = new SolidColorBrush(Color.FromRgb(31, 32, 38)),
+     Margin = new Thickness(0, 0, 0, 3)
+    });
+   }
+
+   Grid inputRow = new Grid();
+   inputRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+   inputRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+   inputRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
    TextBox box = new TextBox { MinHeight = 26, Padding = new Thickness(6, 3, 6, 3), MaxLength = 9, Style = CreateTextBoxStyle() };
    var swatch = new Border {
-    Width = 24, Height = 20, Margin = new Thickness(8, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center,
+    Width = 22, Height = 20, Margin = new Thickness(6, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center,
     BorderBrush = new SolidColorBrush(Color.FromRgb(142, 145, 154)), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(3)
    };
-   AutomationProperties.SetName(box, accessibleName); Grid.SetColumn(box, 1); row.Children.Add(box);
-   AutomationProperties.SetName(swatch, "当前" + label); Grid.SetColumn(swatch, 2); row.Children.Add(swatch);
+   AutomationProperties.SetName(box, accessibleName); Grid.SetColumn(box, 0); inputRow.Children.Add(box);
+   AutomationProperties.SetName(swatch, "当前" + label); Grid.SetColumn(swatch, 1); inputRow.Children.Add(swatch);
    Button picker = MakeButton("选色", "选择" + label, null);
-   picker.MinHeight = 26; picker.Padding = new Thickness(9, 2, 9, 2); picker.Margin = new Thickness(8, 0, 0, 0);
-   Grid.SetColumn(picker, 3); row.Children.Add(picker); parent.Children.Add(row);
-   var field = new ColorField { Label = label, Box = box, Swatch = swatch, DefaultHex = value };
+   picker.MinHeight = 26; picker.Padding = new Thickness(8, 2, 8, 2); picker.Margin = new Thickness(6, 0, 0, 0);
+   Grid.SetColumn(picker, 2); inputRow.Children.Add(picker);
+   cell.Children.Add(inputRow);
+
+   Grid.SetRow(cell, row);
+   Grid.SetColumn(cell, column);
+   grid.Children.Add(cell);
+
+   var field = new ColorField { Label = label, Box = box, Swatch = swatch, PickerButton = picker, DefaultHex = value };
    ApplyColor(field, value);
    box.TextChanged += (s, e) => CommitColorEdit(field, false);
    box.LostKeyboardFocus += (s, e) => CommitColorEdit(field, true);
@@ -389,6 +619,7 @@ namespace AMLyrics {
    bool rgb = hex.Length == 7 && (finished || field.Hex.Length != 9 || !field.Box.IsKeyboardFocusWithin);
    if (hasHexPrefix && (rgb || hex.Length == 9 || (finished && (hex.Length == 4 || hex.Length == 5))) && TryReadColor(hex, out color)) {
     SetColor(field, hex, color);
+    SyncColorPresetSelection();
     RaiseAppearanceChanged();
    } else if (finished) field.Box.Text = field.Hex;
   }
@@ -427,6 +658,7 @@ namespace AMLyrics {
       colorChanged = true;
      }
     }
+    if (colorChanged) SyncColorPresetSelection();
     if (colorChanged || customChanged) RaiseAppearanceChanged();
    } finally {
     colorDialogOpen = false;
@@ -477,9 +709,27 @@ namespace AMLyrics {
    return "#" + (hasAlpha ? color.A.ToString("X2") : "") + color.R.ToString("X2") + color.G.ToString("X2") + color.B.ToString("X2");
   }
 
+  CheckBox CreateBareCheckBox(string label, bool value, string accessibleName) {
+   CheckBox check = new CheckBox { Content = label, IsChecked = value, Foreground = new SolidColorBrush(Color.FromRgb(31, 32, 38)), Style = CreateCheckBoxStyle() };
+   AutomationProperties.SetName(check, accessibleName);
+   return check;
+  }
+
+  CheckBox AddGridCheckBox(Grid grid, int row, int column, string label, bool value, string accessibleName) {
+   CheckBox check = CreateBareCheckBox(label, value, accessibleName);
+   check.Margin = new Thickness(0, 3, 0, 3);
+   check.Checked += (s, e) => RaiseAppearanceChanged();
+   check.Unchecked += (s, e) => RaiseAppearanceChanged();
+   Grid.SetRow(check, row);
+   Grid.SetColumn(check, column);
+   grid.Children.Add(check);
+   return check;
+  }
+
   CheckBox AddCheckBox(Panel parent, string label, bool value, string accessibleName) {
-   CheckBox check = new CheckBox { Content = label, IsChecked = value, Foreground = new SolidColorBrush(Color.FromRgb(31, 32, 38)), Margin = new Thickness(0, 3, 0, 3), Style = CreateCheckBoxStyle() };
-   AutomationProperties.SetName(check, accessibleName); check.Checked += (s, e) => RaiseAppearanceChanged(); check.Unchecked += (s, e) => RaiseAppearanceChanged();
+   CheckBox check = CreateBareCheckBox(label, value, accessibleName);
+   check.Margin = new Thickness(0, 3, 0, 3);
+   check.Checked += (s, e) => RaiseAppearanceChanged(); check.Unchecked += (s, e) => RaiseAppearanceChanged();
    parent.Children.Add(check); return check;
   }
 
@@ -655,7 +905,9 @@ namespace AMLyrics {
    var appearanceHandler = AppearanceChanged; if (appearanceHandler != null) appearanceHandler(this, EventArgs.Empty);
   }
   void RaiseEvent(EventHandler handler) { if (handler != null) handler(this, EventArgs.Empty); }
-  static void SelectItem(ComboBox combo, string value) { if (combo.Items.Contains(value)) combo.SelectedItem = value; }
+  static void SelectItem(ComboBox combo, string value) {
+   if (combo.Items.Contains(value) && !Equals(combo.SelectedItem, value)) combo.SelectedItem = value;
+  }
   static bool TryReadColor(string value, out Color color) {
    try {
     object converted = ColorConverter.ConvertFromString(value);

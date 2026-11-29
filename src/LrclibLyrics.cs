@@ -121,6 +121,7 @@ namespace AMLyrics {
   sealed class CandidateEntry {
    public LrclibRecord Record;
    public bool IsSynced;
+   public bool IsWordSynced;
    public int TimedLines;
    public bool HasFractional;
    public string Fingerprint;
@@ -142,9 +143,11 @@ namespace AMLyrics {
     var parsed = LrcParser.Parse(raw, "");
     if (parsed == null || parsed.Lines == null || parsed.Lines.Count == 0) continue;
     bool isSynced = !string.IsNullOrWhiteSpace(r.syncedLyrics) && parsed.IsSynchronized;
+    bool isWordSynced = isSynced && parsed.IsWordSynchronized;
     entries.Add(new CandidateEntry {
      Record = r,
      IsSynced = isSynced,
+     IsWordSynced = isWordSynced,
      TimedLines = isSynced ? parsed.Lines.Count : 0,
      HasFractional = isSynced && HasFractionalTimestamps(r.syncedLyrics),
      Fingerprint = BuildLyricsFingerprint(parsed)
@@ -155,6 +158,7 @@ namespace AMLyrics {
    var ordered = entries
     .Where(e => bestSyncedLines > 0 ? (e.IsSynced && e.TimedLines >= minSyncedLines) : true)
     .OrderByDescending(e => e.IsSynced)
+    .ThenByDescending(e => e.IsWordSynced)
     .ThenByDescending(e => metadata.Album.Length > 0 && LyricsMetadata.Normalize(e.Record.albumName) == targetAlbum)
     .ThenBy(e => Math.Abs(e.Record.duration - metadata.Duration))
     .ThenByDescending(e => e.TimedLines)
@@ -215,7 +219,8 @@ namespace AMLyrics {
    string source = "LRCLIB · " + record.trackName + " / " + record.artistName;
    if (totalCount > 1) source += string.Format(CultureInfo.InvariantCulture, "（版本 {0}/{1}）", index + 1, totalCount);
    var document = LrcParser.Parse(text, source);
-   return document.Lines.Count == 0 ? null : document;
+   if (document != null) document.ProviderId = "lrclib";
+   return document == null || document.Lines.Count == 0 ? null : document;
   }
   static bool RecordsEqual(LrclibRecord a, LrclibRecord b) {
    if (ReferenceEquals(a, b)) return true;

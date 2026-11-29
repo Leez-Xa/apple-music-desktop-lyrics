@@ -26,12 +26,58 @@ class CoreTests {
   Check(LrcParser.Parse("[ar:歌手]\n\n", "").Lines.Count == 0, "Parser: metadata-only document is empty");
   Check(LrcParser.Parse("[00:00]\n[00:01]x", "").Lines[0].Text == "", "Parser: blank timed line preserves instrumental break");
   var enhancedZh = LrcParser.Parse("[00:10.580]<00:10.580>曲<00:11.638>： <00:12.696>林<00:13.754>俊<00:14.812>杰<00:15.870>", "enhanced-zh");
-  Check(enhancedZh.IsSynchronized && enhancedZh.Lines.Count == 1 && enhancedZh.Lines[0].Text == "曲： 林俊杰", "Parser: strips Enhanced LRC word timestamps from Chinese lyrics");
+  Check(enhancedZh.IsSynchronized && enhancedZh.IsWordSynchronized && enhancedZh.Lines.Count == 1 && enhancedZh.Lines[0].Text == "曲： 林俊杰", "Parser: strips Enhanced LRC word timestamps from Chinese lyrics and enables word sync");
   Near(enhancedZh.Lines[0].TimestampSeconds, 10.58, "Parser: Enhanced LRC retains line timestamp");
+  Check(enhancedZh.Lines[0].HasWordTiming && enhancedZh.Lines[0].Words.Count == 5 &&
+   enhancedZh.Lines[0].Words.All(w => enhancedZh.Lines[0].Text.Substring(w.StartCharIndex, w.Length) == w.Text),
+   "Parser: Enhanced LRC generates exact char-indexed LyricWord spans");
+  Near(enhancedZh.Lines[0].Words[0].StartSeconds, 10.58, "Parser: Enhanced LRC first word start");
+  Near(enhancedZh.Lines[0].Words[0].EndSeconds, 11.638, "Parser: Enhanced LRC first word end");
+  Near(enhancedZh.Lines[0].Words[4].EndSeconds, 15.870, "Parser: Enhanced LRC closing tag sets final word end");
+
   var enhancedEn = LrcParser.Parse("[00:12.00]<00:12.00>Hello <00:12.50>world<00:13.00> <3\n[00:20.00]<00:20.00><00:24.00>", "enhanced-en");
   Check(enhancedEn.IsSynchronized && enhancedEn.Lines.Count == 2 && enhancedEn.Lines[0].Text == "Hello world <3" && enhancedEn.Lines[1].Text == "", "Parser: strips Enhanced LRC word timestamps while keeping literal angle text and instrumental breaks");
+  Check(enhancedEn.Lines[0].HasWordTiming && enhancedEn.Lines[0].Words.Count == 3 && !enhancedEn.Lines[1].HasWordTiming, "Parser: Enhanced LRC keeps instrumental lines without words");
+
   var untimedEnhanced = LrcParser.Parse("<00:05.290>词<00:05.951>： <00:06.612>简胜", "enhanced-plain");
-  Check(!untimedEnhanced.IsSynchronized && untimedEnhanced.Lines.Count == 1 && untimedEnhanced.Lines[0].Text == "词： 简胜", "Parser: strips word timestamps on untimed lines without fabricating sync");
+  Check(!untimedEnhanced.IsSynchronized && !untimedEnhanced.IsWordSynchronized && untimedEnhanced.Lines.Count == 1 && untimedEnhanced.Lines[0].Text == "词： 简胜", "Parser: strips word timestamps on untimed lines without fabricating sync");
+
+  var plainSynced = LrcParser.Parse("[00:05.00]普通逐行甲\n[00:10.00]普通逐行乙", "line-only");
+  Check(plainSynced.IsSynchronized && !plainSynced.IsWordSynchronized && plainSynced.Lines.All(l => !l.HasWordTiming),
+   "Parser: plain line-level LRC leaves HasWordTiming false for honest fallback");
+
+  string yrcText = "{\"t\":0,\"c\":[{\"tx\":\"作词: 测试\"}]}\n[1000,2500](1000,500,0)晴(1500,700,0)天(2200,1300,0)里";
+  string yrcTrans = "[00:01.20]On a sunny day";
+  string yrcRom = "[00:00.85]qing tian li";
+  var yrcDoc = YrcParser.Parse(yrcText, "yrc", yrcTrans, yrcRom);
+  Check(yrcDoc.IsSynchronized && yrcDoc.IsWordSynchronized && yrcDoc.Lines.Count == 1 &&
+   yrcDoc.Lines[0].Text == "晴天里" && yrcDoc.Lines[0].Words.Count == 3 &&
+   yrcDoc.Lines[0].Translation == "On a sunny day" && yrcDoc.Lines[0].Romanization == "qing tian li",
+   "YrcParser: parses YRC words, skips JSON header, and merges tlyric/romalrc within 0.35s tolerance");
+  Near(yrcDoc.Lines[0].Words[1].StartSeconds, 1.5, "YrcParser: second word start");
+  Near(yrcDoc.Lines[0].Words[1].EndSeconds, 2.2, "YrcParser: second word end");
+
+  string qrcInner = "[1000,2000]夜(1000,400)空(1400,600)中(2000,1000)";
+  string qrcXml = "<?xml version=\"1.0\" encoding=\"utf-8\"?><QrcInfos><LyricInfo><Lyric_1 LyricType=\"1\" LyricContent=\"" + qrcInner + "\"/></LyricInfo></QrcInfos>";
+  string qrcHex = QrcParser.EncryptHexForTest(qrcXml);
+  var qrcFromHex = QrcParser.Parse(qrcHex, "qrc-hex", "[00:01.00]In the night sky", "[00:01.10]ye kong zhong");
+  Check(qrcFromHex.IsSynchronized && qrcFromHex.IsWordSynchronized && qrcFromHex.Lines.Count == 1 &&
+   qrcFromHex.Lines[0].Text == "夜空中" && qrcFromHex.Lines[0].Words.Count == 3 &&
+   qrcFromHex.Lines[0].Words.All(w => qrcFromHex.Lines[0].Text.Substring(w.StartCharIndex, w.Length) == w.Text) &&
+   qrcFromHex.Lines[0].Translation == "In the night sky" && qrcFromHex.Lines[0].Romanization == "ye kong zhong",
+   "QrcParser: decrypts TripleDES+zlib hex payload, extracts LyricContent, parses post-word timestamps, and merges aux");
+  Near(qrcFromHex.Lines[0].Words[0].StartSeconds, 1.0, "QrcParser: first word start");
+  Near(qrcFromHex.Lines[0].Words[0].EndSeconds, 1.4, "QrcParser: first word end");
+
+  string ttml = "<tt xmlns=\"http://www.w3.org/ns/ttml\" xmlns:ttm=\"http://www.w3.org/ns/ttml#metadata\"><body><div>" +
+   "<p begin=\"00:01.000\" end=\"00:04.000\"><span begin=\"00:01.000\" end=\"00:02.000\">Hello</span> <span begin=\"00:02.000\" end=\"00:04.000\">World</span>" +
+   "<span ttm:role=\"x-translation\">你好世界</span><span ttm:role=\"x-roman\">he lou</span></p></div></body></tt>";
+  var ttmlDoc = TtmlParser.Parse(ttml, "ttml");
+  Check(ttmlDoc.IsSynchronized && ttmlDoc.IsWordSynchronized && ttmlDoc.Lines.Count == 1 &&
+   ttmlDoc.Lines[0].Text == "Hello World" && ttmlDoc.Lines[0].Words.Count == 2 &&
+   ttmlDoc.Lines[0].Words[0].Text == "Hello" && ttmlDoc.Lines[0].Words[1].Text == "World" &&
+   ttmlDoc.Lines[0].Translation == "你好世界" && ttmlDoc.Lines[0].Romanization == "he lou",
+   "TtmlParser: parses span timings, preserves inline spaces, and extracts translation/romanization roles");
   string longLine = new string('长', 2400) + " English 混排 end";
   var longDoc = LrcParser.Parse("[00:05.00]" + longLine + "\n[00:05.00]翻译 translation\n[00:05.00]翻译 translation", "long");
   Check(longDoc.IsSynchronized && longDoc.Lines.Count == 1 && longDoc.Lines[0].Text.StartsWith("长长长") && longDoc.Lines[0].Text.Contains("English 混排 end") && longDoc.Lines[0].Text.Split('\n').Length == 2, "Parser: long mixed-script lyric and merged translation retained without truncation");
@@ -110,6 +156,12 @@ class CoreTests {
    Check(utf.Lines[0].Text == "中文歌词", "Files: UTF-8 Chinese preserved");
    var utf16 = await LocalLyricsProvider.ReadFileAsync(Path.Combine(args[0], "utf16.lrc"), CancellationToken.None);
    Check(utf16.Lines[0].Text == "中文歌词", "Files: Unicode BOM preserved");
+   var localYrc = await LocalLyricsProvider.ReadFileAsync(Path.Combine(args[0], "sample.yrc"), CancellationToken.None);
+   Check(localYrc.IsWordSynchronized && localYrc.ProviderId == "local" && localYrc.Lines[0].Text == "你好", "Files: ReadFileAsync auto-detects YRC");
+   var localQrc = await LocalLyricsProvider.ReadFileAsync(Path.Combine(args[0], "sample.qrc"), CancellationToken.None);
+   Check(localQrc.IsWordSynchronized && localQrc.ProviderId == "local" && localQrc.Lines[0].Text == "世界", "Files: ReadFileAsync auto-detects QRC");
+   var localTtml = await LocalLyricsProvider.ReadFileAsync(Path.Combine(args[0], "sample.ttml"), CancellationToken.None);
+   Check(localTtml.IsWordSynchronized && localTtml.ProviderId == "local" && localTtml.Lines[0].Text == "早安", "Files: ReadFileAsync auto-detects TTML");
    try { await LocalLyricsProvider.ReadFileAsync(Path.Combine(args[0], "invalid.lrc"), CancellationToken.None); Check(false, "Files: invalid UTF-8 rejected"); }
    catch (System.Text.DecoderFallbackException) { Check(true, "Files: invalid UTF-8 rejected"); }
    try { await LocalLyricsProvider.ReadFileAsync(Path.Combine(args[0], "oversized.lrc"), CancellationToken.None); Check(false, "Files: oversized import rejected"); }

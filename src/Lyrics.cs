@@ -83,13 +83,81 @@ namespace AMLyrics {
  }
  public static class LrcParser {
   static readonly Regex Stamp = new Regex(@"\[(\d{1,4}):([0-5]?\d)(?:[\.:](\d{1,3}))?\]", RegexOptions.Compiled);
-  static readonly Regex WordStamp = new Regex(@"<\d{1,4}:[0-5]?\d(?:[\.:]\d{1,3})?>", RegexOptions.Compiled);
+  static readonly Regex WordStamp = new Regex(@"<(\d{1,4}):([0-5]?\d)(?:[\.:](\d{1,3}))?>", RegexOptions.Compiled);
   static readonly Regex Offset = new Regex(@"\[offset:([+-]?\d+)\]", RegexOptions.IgnoreCase);
   static readonly Regex Metadata = new Regex(@"^\[(ar|al|ti|au|by|re|ve|length|offset):.*\]$", RegexOptions.IgnoreCase);
+
+  sealed class ParsedTimedEntry {
+   public LyricLine Line;
+   public bool NeedsFinalWordClosure;
+  }
+
+  static double ParseStampSeconds(Match match, double offset) {
+   double minutes = double.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture);
+   double seconds = double.Parse(match.Groups[2].Value, CultureInfo.InvariantCulture);
+   string fraction = match.Groups[3].Value;
+   double f = fraction.Length == 0 ? 0 : double.Parse(fraction, CultureInfo.InvariantCulture) / Math.Pow(10, fraction.Length);
+   return Math.Max(0, minutes * 60 + seconds + f - offset);
+  }
+
+  static ParsedTimedEntry ParseEnhancedLine(double lineTs, string rawBody, string lineText, double offset) {
+   MatchCollection wordMatches = WordStamp.Matches(rawBody);
+   if (wordMatches.Count == 0 || lineText.Length == 0) {
+    return new ParsedTimedEntry { Line = new LyricLine(lineTs, lineText), NeedsFinalWordClosure = false };
+   }
+
+   var segments = new List<RawTextSegment>();
+   if (wordMatches[0].Index > 0) {
+    string prefix = rawBody.Substring(0, wordMatches[0].Index);
+    double firstTagTs = ParseStampSeconds(wordMatches[0], offset);
+    segments.Add(new RawTextSegment {
+     StartSeconds = lineTs,
+     EndSeconds = Math.Max(lineTs, firstTagTs),
+     Text = prefix,
+     IsTimed = true
+    });
+   }
+
+   bool lastClosedExplicitly = true;
+   for (int i = 0; i < wordMatches.Count; i++) {
+    Match wm = wordMatches[i];
+    double tStart = ParseStampSeconds(wm, offset);
+    int segStart = wm.Index + wm.Length;
+    int segEnd = (i + 1 < wordMatches.Count) ? wordMatches[i + 1].Index : rawBody.Length;
+    string segText = rawBody.Substring(segStart, segEnd - segStart);
+    if (segText.Length == 0) continue;
+
+    bool hasNext = (i + 1 < wordMatches.Count);
+    double tEnd = hasNext ? Math.Max(tStart, ParseStampSeconds(wordMatches[i + 1], offset)) : tStart;
+    segments.Add(new RawTextSegment {
+     StartSeconds = tStart,
+     EndSeconds = tEnd,
+     Text = segText,
+     IsTimed = true
+    });
+    if (!string.IsNullOrWhiteSpace(segText)) {
+     lastClosedExplicitly = hasNext;
+    }
+   }
+
+   string trimmedText;
+   List<LyricWord> candidateWords;
+   WordLyricsParsers.BuildTrimmedLineAndWords(segments, out trimmedText, out candidateWords);
+   var line = new LyricLine(lineTs, lineText);
+   if (string.Equals(trimmedText, lineText, StringComparison.Ordinal) && candidateWords.Count > 0) {
+    line.Words = candidateWords;
+   }
+   return new ParsedTimedEntry {
+    Line = line,
+    NeedsFinalWordClosure = !lastClosedExplicitly && line.Words.Count > 0
+   };
+  }
+
   public static LyricDocument Parse(string text, string source) {
    if (text == null) throw new ArgumentNullException("text");
    var document = new LyricDocument { Source = source };
    var plain = new List<string>();
+   var rawEntries = new List<ParsedTimedEntry>();
    double offset = 0;
    foreach (Match match in Offset.Matches(text)) { long value; if (long.TryParse(match.Groups[1].Value, out value)) offset = value / 1000.0; }
    foreach (string original in text.Replace("\r", "").Split('\n')) {
@@ -107,23 +175,31 @@ namespace AMLyrics {
      }
      continue;
     }
-    string words = WordStamp.Replace(line.Substring(end), "").Trim();
-    foreach (Match stamp in stamps) {
-     double minutes = double.Parse(stamp.Groups[1].Value, CultureInfo.InvariantCulture);
-     double seconds = double.Parse(stamp.Groups[2].Value, CultureInfo.InvariantCulture);
-     string fraction = stamp.Groups[3].Value;
-     double f = fraction.Length == 0 ? 0 : double.Parse(fraction, CultureInfo.InvariantCulture) / Math.Pow(10, fraction.Length);
-     document.Lines.Add(new LyricLine(Math.Max(0, minutes * 60 + seconds + f - offset), words));
+    string rawBody = line.Substring(end);
+    string words = WordStamp.Replace(rawBody, "").Trim();
+    if (stamps.Count == 1 && words.Length > 0 && WordStamp.IsMatch(rawBody)) {
+     double ts = ParseStampSeconds(stamps[0], offset);
+     rawEntries.Add(ParseEnhancedLine(ts, rawBody, words, offset));
+    } else {
+     foreach (Match stamp in stamps) {
+      rawEntries.Add(new ParsedTimedEntry {
+       Line = new LyricLine(ParseStampSeconds(stamp, offset), words),
+       NeedsFinalWordClosure = false
+      });
+     }
     }
    }
-   if (document.Lines.Count > 0) {
+   if (rawEntries.Count > 0) {
     // Same timestamp may represent a translation/romanization, or an occasional overlapping backing-vocal line in monolingual LRCs.
-    var groups = document.Lines.OrderBy(l => l.TimestampSeconds)
-     .GroupBy(l => l.TimestampSeconds)
+    var groups = rawEntries.OrderBy(e => e.Line.TimestampSeconds)
+     .GroupBy(e => e.Line.TimestampSeconds)
      .Select(g => {
-      var parts = g.Select(l => l.Text).Distinct().ToList();
+      var parts = g.Select(e => e.Line.Text).Distinct().ToList();
       var nonEmpty = parts.Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
-      return new { Key = g.Key, Parts = parts, NonEmpty = nonEmpty };
+      ParsedTimedEntry primary = g.FirstOrDefault(e => parts.Count > 0 && e.Line.Text == parts[0] && e.Line.Words.Count > 0)
+       ?? g.FirstOrDefault(e => parts.Count > 0 && e.Line.Text == parts[0])
+       ?? g.First();
+      return new { Key = g.Key, Parts = parts, NonEmpty = nonEmpty, Primary = primary };
      }).ToList();
 
     int totalNonEmptyGroups = groups.Count(g => g.NonEmpty.Count >= 1);
@@ -132,7 +208,9 @@ namespace AMLyrics {
      (totalNonEmptyGroups <= 4 && multiLineGroups >= 1) ||
      (multiLineGroups >= 3 && (double)multiLineGroups / Math.Max(1, totalNonEmptyGroups) >= 0.25);
 
-    document.Lines = groups.Select(g => {
+    var finalLines = new List<LyricLine>(groups.Count);
+    for (int i = 0; i < groups.Count; i++) {
+     var g = groups[i];
      string joinedText = treatAsMultiTrack
       ? string.Join("\n", g.Parts)
       : (g.Parts.Count > 1 ? string.Join(" / ", g.NonEmpty) : string.Join("\n", g.Parts));
@@ -141,8 +219,27 @@ namespace AMLyrics {
       if (g.NonEmpty.Count == 2) item.Translation = g.NonEmpty[1];
       else if (g.NonEmpty.Count >= 3) { item.Romanization = g.NonEmpty[1]; item.Translation = g.NonEmpty[2]; }
      }
-     return item;
-    }).ToList();
+     bool preserveWords = (treatAsMultiTrack || g.NonEmpty.Count <= 1) &&
+      g.Primary != null &&
+      g.Primary.Line.Words.Count > 0 &&
+      joinedText.StartsWith(g.Primary.Line.Text, StringComparison.Ordinal);
+     if (preserveWords) {
+      var candidateWords = new List<LyricWord>(g.Primary.Line.Words.Count);
+      for (int w = 0; w < g.Primary.Line.Words.Count; w++) {
+       candidateWords.Add(g.Primary.Line.Words[w].Clone());
+      }
+      if (g.Primary.NeedsFinalWordClosure && candidateWords.Count > 0) {
+       LyricWord lastWord = candidateWords[candidateWords.Count - 1];
+       double closeAt = (i + 1 < groups.Count)
+        ? Math.Min(groups[i + 1].Key, lastWord.StartSeconds + 1.2)
+        : (lastWord.StartSeconds + 1.2);
+       lastWord.EndSeconds = Math.Max(lastWord.StartSeconds, closeAt);
+      }
+      item.Words = WordLyricsParsers.ValidateAndNormalizeWords(item.Text, candidateWords);
+     }
+     finalLines.Add(item);
+    }
+    document.Lines = finalLines;
     document.IsSynchronized = true;
    } else {
     document.Lines = plain.Select(s => new LyricLine(0, s)).ToList();
@@ -169,7 +266,9 @@ namespace AMLyrics {
     string text;
     using (var reader = new StreamReader(path, new UTF8Encoding(false, true), true)) text = reader.ReadToEnd();
     token.ThrowIfCancellationRequested();
-    return LrcParser.Parse(text, "本地 · " + Path.GetFileName(path));
+    LyricDocument document = UnifiedLyricsFormatDetector.Parse(text, "本地 · " + Path.GetFileName(path), Path.GetExtension(path));
+    if (document != null) document.ProviderId = "local";
+    return document;
    }, token).ConfigureAwait(false);
   }
  }
