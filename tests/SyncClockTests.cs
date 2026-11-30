@@ -97,6 +97,37 @@ namespace AMLyricsTests {
    mono = 112.0;
    double pPaused = clock.UpdateAndRead(MakeSample("SongB", 1.0, false, u0.AddSeconds(7), t0), t0);
    Check(Math.Abs(pPaused - 1.0) < 0.01, "PlaybackClock: paused state freezes position");
+
+   // Integer-floored SMTC ticks on ~1.026s cadence must NOT drag monotonic clock backward
+   clock.Reset();
+   double intMono = 200.0;
+   var intClock = new PlaybackClock(() => intMono);
+   DateTime baseUtc = DateTime.UtcNow;
+   Func<int, double, MediaSample> makeIntTick = (rawSec, elapsedWall) => {
+    DateTime tu = baseUtc.AddSeconds(elapsedWall);
+    DateTime cap = tu.AddMilliseconds(40);
+    return new MediaSample {
+     Status = "Connected",
+     TimelineReliable = true,
+     TimelineUpdatedUtc = tu,
+     RawPositionSeconds = rawSec,
+     ReceivedAtUtc = cap,
+     Track = new TrackSnapshot {
+      SourceAppId = "AppleMusic.Test", IsAppleMusic = true, Title = "FloorSong", Artist = "A",
+      PositionSeconds = rawSec + 0.04, DurationSeconds = 200.0, PlaybackRate = 1.0, IsPlaying = true, CapturedAtUtc = cap
+     }
+    };
+   };
+   intClock.UpdateAndRead(makeIntTick(10, 0.0), baseUtc.AddMilliseconds(40));
+   double driftedPos = 0.0;
+   for (int step = 1; step <= 12; step++) {
+    double wall = step * 1.026;
+    intMono = 200.0 + wall;
+    driftedPos = intClock.UpdateAndRead(makeIntTick(10 + step, wall), baseUtc.AddSeconds(wall).AddMilliseconds(40));
+   }
+   double expectedSmooth = 10.04 + 12 * 1.026;
+   Check(Math.Abs(driftedPos - expectedSmooth) < 0.05,
+    "PlaybackClock: 1.026s integer-floor SMTC ticks do not slew clock backward into floor trough");
   }
 
   static void TestLyricsAutoCalibrator() {
@@ -131,13 +162,15 @@ namespace AMLyricsTests {
    cal.Reset("Track1", "qq");
    cal.Observe("Track1", "qq", doc, snap(0), 9.2, false, true);
    Check(cal.Observe("Track1", "qq", doc, snap(1), 14.2, false, true) == null, "AutoCalibrator: never overrides explicit user offset");
-   // Skips AMLL native master
+   // Skips AMLL and apple_cache native masters
    Check(cal.Observe("Track1", "amll", doc, snap(1), 14.2, false, false) == null, "AutoCalibrator: skips amll native master");
+   Check(cal.Observe("Track1", "apple_cache", doc, snap(1), 14.2, false, false) == null, "AutoCalibrator: skips apple_cache native master");
   }
 
   static void TestProviderScopedTiming() {
    var timing = new LyricTiming();
-   Check(Math.Abs(timing.Read("K1", "amll") - 0.0) < 0.001, "LyricTiming: amll defaults to 0.0s lead");
+   Check(Math.Abs(timing.Read("K1", "amll") - LyricTiming.NativeDefaultLeadSeconds) < 0.001, "LyricTiming: amll defaults to 1.2s SMTC lead");
+   Check(Math.Abs(timing.Read("K1", "apple_cache") - LyricTiming.NativeDefaultLeadSeconds) < 0.001, "LyricTiming: apple_cache defaults to 1.2s SMTC lead");
    Check(Math.Abs(timing.Read("K1", "qq") - 1.5) < 0.001, "LyricTiming: qq defaults to 1.5s lead");
    timing.SetAbsolute("K1", "qq", 2.4);
    Check(Math.Abs(timing.Read("K1", "qq") - 2.4) < 0.001 && Math.Abs(timing.Read("K1", "netease") - 1.5) < 0.001,

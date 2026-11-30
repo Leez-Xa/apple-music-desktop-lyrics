@@ -5,6 +5,8 @@ using System.Windows;
 
 namespace AMLyrics {
  public enum LyricsLongLineMode { Fit, Marquee, Ellipsis }
+ public enum LyricsLineCountMode { Double, Single }
+ public enum LyricsOrientation { Horizontal, Vertical }
 
  public sealed class LyricsColorPreset {
   public string Name { get; private set; }
@@ -85,6 +87,9 @@ namespace AMLyrics {
  public sealed class LyricsDisplaySettings {
   public const double MinimumFontSize = LyricsLayoutMetrics.MinimumFontSize;
   public const double MaximumFontSize = LyricsLayoutMetrics.MaximumFontSize;
+  public const double MinimumVerticalHeight = 260;
+  public const double MaximumVerticalHeight = 960;
+  public const double DefaultVerticalHeight = 460;
   public double FontSize = 30;
   public string ColorPresetName = LyricsColorPresets.DefaultPresetName;
   public string HighlightStartHex = "#FF2A85";
@@ -99,9 +104,16 @@ namespace AMLyrics {
   public bool AnimateLongLines = true;
   public bool WordFloatEnabled = false;
   public bool WordGlowEnabled = false;
-  public int AnimationFps = 60;
+  public int AnimationFps = 120;
   public bool ShowTranslation;
   public bool ShowRomanization;
+  public LyricsLineCountMode LineCountMode = LyricsLineCountMode.Double;
+  public LyricsOrientation Orientation = LyricsOrientation.Horizontal;
+  public bool AdaptiveWidthEnabled = true;
+  public bool AutoFadeOnPauseEnabled = true;
+  public bool DuetAlignmentEnabled = true;
+  public bool BackgroundVocalsEnabled = true;
+  public double VerticalHeight = DefaultVerticalHeight;
   public int[] CustomColors = new int[0];
 
   public static int[] NormalizeCustomColors(int[] colors) {
@@ -145,6 +157,13 @@ namespace AMLyrics {
     AnimationFps = AnimationFps,
     ShowTranslation = ShowTranslation,
     ShowRomanization = ShowRomanization,
+    LineCountMode = LineCountMode,
+    Orientation = Orientation,
+    AdaptiveWidthEnabled = AdaptiveWidthEnabled,
+    AutoFadeOnPauseEnabled = AutoFadeOnPauseEnabled,
+    DuetAlignmentEnabled = DuetAlignmentEnabled,
+    BackgroundVocalsEnabled = BackgroundVocalsEnabled,
+    VerticalHeight = VerticalHeight,
     CustomColors = NormalizeCustomColors(CustomColors)
    };
   }
@@ -152,13 +171,22 @@ namespace AMLyrics {
   public void Normalize() {
    FontSize = Clamp(FontSize, MinimumFontSize, MaximumFontSize);
    BackgroundOpacity = Clamp(BackgroundOpacity, 0, 1);
+   VerticalHeight = double.IsNaN(VerticalHeight) || double.IsInfinity(VerticalHeight)
+    ? DefaultVerticalHeight
+    : Clamp(VerticalHeight, MinimumVerticalHeight, MaximumVerticalHeight);
+   if (LineCountMode != LyricsLineCountMode.Single && LineCountMode != LyricsLineCountMode.Double) {
+    LineCountMode = LyricsLineCountMode.Double;
+   }
+   if (Orientation != LyricsOrientation.Horizontal && Orientation != LyricsOrientation.Vertical) {
+    Orientation = LyricsOrientation.Horizontal;
+   }
    if (string.IsNullOrWhiteSpace(HighlightStartHex)) HighlightStartHex = "#FF2A85";
    if (string.IsNullOrWhiteSpace(HighlightEndHex)) HighlightEndHex = "#00F0FF";
    if (string.IsNullOrWhiteSpace(ForegroundHex)) ForegroundHex = "#F4F8FF";
    if (string.IsNullOrWhiteSpace(FontFamilyName)) FontFamilyName = "Segoe UI";
    if (string.IsNullOrWhiteSpace(FontWeightName)) FontWeightName = "常规";
    if (string.IsNullOrWhiteSpace(StrokeHex)) StrokeHex = "#140B24";
-   AnimationFps = AnimationFps == 30 ? 30 : 60;
+   AnimationFps = (AnimationFps > 0 && AnimationFps <= 60) ? 60 : 120;
    CustomColors = NormalizeCustomColors(CustomColors);
 
    string matched = LyricsColorPresets.MatchPresetName(HighlightStartHex, HighlightEndHex, ForegroundHex, StrokeHex);
@@ -188,6 +216,8 @@ namespace AMLyrics {
   public double Width = DefaultWidth;
   public double Left = double.NaN;
   public double Top = double.NaN;
+  public double SettingsWindowLeft = double.NaN;
+  public double SettingsWindowTop = double.NaN;
   public string ScreenDeviceName = "";
   public LyricsDisplaySettings Display = new LyricsDisplaySettings();
   public Dictionary<string,double> TimingOffsets = new Dictionary<string,double>();
@@ -197,6 +227,7 @@ namespace AMLyrics {
   public LyricsWindowPreferences Clone() {
    return new LyricsWindowPreferences {
     Enabled = Enabled, Locked = Locked, Width = Width, Left = Left, Top = Top,
+    SettingsWindowLeft = SettingsWindowLeft, SettingsWindowTop = SettingsWindowTop,
     ScreenDeviceName = ScreenDeviceName ?? "",
     Display = Display == null ? new LyricsDisplaySettings() : Display.Clone(),
     TimingOffsets = TimingOffsets == null ? new Dictionary<string,double>() : new Dictionary<string,double>(TimingOffsets),

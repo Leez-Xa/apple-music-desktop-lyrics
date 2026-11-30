@@ -7,6 +7,7 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Effects;
 using System.Windows.Shapes;
 using Forms = System.Windows.Forms;
 
@@ -221,14 +222,20 @@ namespace AMLyrics {
    Color.FromRgb(0x8B, 0x5C, 0xF6), Color.FromRgb(0xC0, 0x84, 0xFC), Color.FromRgb(0xE8, 0x79, 0xF9), Color.FromRgb(0xEC, 0x48, 0x99)
   };
 
-  static readonly Brush TextPrimaryBrush = CreateFrozenBrush(31, 32, 38);
-  static readonly Brush TextSecondaryBrush = CreateFrozenBrush(88, 91, 101);
-  static readonly Brush NoticeAccentBrush = CreateFrozenBrush(154, 44, 76);
-  static readonly Brush SubtleBorderBrush = CreateFrozenBrush(190, 193, 202);
-  static readonly Brush SwatchInnerBorderBrush = CreateFrozenBrush(184, 188, 200);
-  static readonly Brush EmptySlotBorderBrush = CreateFrozenBrush(207, 211, 220);
-  static readonly Brush EmptySlotFillBrush = CreateFrozenBrush(245, 246, 250);
-  static readonly Brush EmptyPlusBrush = CreateFrozenBrush(154, 160, 174);
+  static readonly Brush PaperWhiteBrush = CreateFrozenBrush(0xFF, 0xFF, 0xFF);
+  static readonly Brush CloudCardBrush = CreateFrozenBrush(0xEB, 0xF0, 0xF8);
+  static readonly Brush CharcoalBrush = CreateFrozenBrush(0x1F, 0x20, 0x25);
+  static readonly Brush CharcoalHoverBrush = CreateFrozenBrush(0x2E, 0x30, 0x38);
+  static readonly Brush MetricBlueBrush = CreateFrozenBrush(0x41, 0x5E, 0xEE);
+  static readonly Brush SoftHoverBrush = CreateFrozenBrush(0xE0, 0xE7, 0xF3);
+  static readonly Brush TextPrimaryBrush = CreateFrozenBrush(0x22, 0x23, 0x26);
+  static readonly Brush TextSecondaryBrush = CreateFrozenBrush(0x74, 0x76, 0x79);
+  static readonly Brush NoticeAccentBrush = CreateFrozenBrush(0x41, 0x5E, 0xEE);
+  static readonly Brush SubtleBorderBrush = CreateFrozenBrush(0xD8, 0xDF, 0xEC);
+  static readonly Brush SwatchInnerBorderBrush = CreateFrozenBrush(0xC8, 0xD0, 0xDF);
+  static readonly Brush EmptySlotBorderBrush = CreateFrozenBrush(0xD0, 0xD7, 0xE4);
+  static readonly Brush EmptySlotFillBrush = CreateFrozenBrush(0xFF, 0xFF, 0xFF);
+  static readonly Brush EmptyPlusBrush = CreateFrozenBrush(0x8C, 0x94, 0xA4);
 
   readonly CustomColorPaletteState paletteState;
   readonly Color initialRgb;
@@ -272,13 +279,14 @@ namespace AMLyrics {
   public LyricsColorPickerDialog(Color initialColor, int[] existingCustomColors, string title = "选择颜色") {
    string effectiveTitle = string.IsNullOrWhiteSpace(title) ? "选择颜色" : title;
    Title = effectiveTitle;
-   WindowStyle = WindowStyle.SingleBorderWindow;
+   WindowStyle = WindowStyle.None;
+   AllowsTransparency = true;
    ResizeMode = ResizeMode.NoResize;
    ShowInTaskbar = false;
    Topmost = true;
    SizeToContent = SizeToContent.WidthAndHeight;
    WindowStartupLocation = WindowStartupLocation.CenterScreen;
-   Background = Brushes.White;
+   Background = Brushes.Transparent;
    UseLayoutRounding = true;
    SnapsToDevicePixels = true;
    FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI, Microsoft YaHei");
@@ -296,18 +304,65 @@ namespace AMLyrics {
    customSlotPlusLabels = new TextBlock[CustomColorPaletteState.SlotCount];
 
    Style buttonStyle = CreateButtonStyle();
+   Style cardButtonStyle = CreateCardButtonStyle();
    Style textBoxStyle = CreateTextBoxStyle();
 
-   Grid root = new Grid { Margin = new Thickness(14) };
+   Grid root = new Grid();
    root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
    root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+   root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+   // Draggable Bevel header
+   Border headerBar = new Border {
+    Background = Brushes.Transparent,
+    Margin = new Thickness(0, 0, 0, 12),
+    Cursor = Cursors.SizeAll
+   };
+   headerBar.MouseLeftButtonDown += (s, e) => {
+    if (e.ChangedButton == MouseButton.Left && !(e.OriginalSource is Button)) {
+     try { DragMove(); } catch { }
+    }
+   };
+   DockPanel headerDock = new DockPanel { LastChildFill = true };
+   Button closeBtn = new Button {
+    Width = 28,
+    Height = 28,
+    Cursor = Cursors.Hand,
+    ToolTip = "关闭 (Esc)",
+    Style = CreateCircularCloseButtonStyle(),
+    Content = new Path {
+     Data = Geometry.Parse("M 1,1 L 8,8 M 8,1 L 1,8"),
+     Stroke = TextPrimaryBrush,
+     StrokeThickness = 1.6,
+     StrokeStartLineCap = PenLineCap.Round,
+     StrokeEndLineCap = PenLineCap.Round,
+     Width = 9,
+     Height = 9,
+     HorizontalAlignment = HorizontalAlignment.Center,
+     VerticalAlignment = VerticalAlignment.Center
+    }
+   };
+   AutomationProperties.SetName(closeBtn, "关闭调色盘");
+   closeBtn.Click += (s, e) => { DialogResult = false; Close(); };
+   DockPanel.SetDock(closeBtn, Dock.Right);
+   headerDock.Children.Add(closeBtn);
+   headerDock.Children.Add(new TextBlock {
+    Text = effectiveTitle,
+    FontSize = 16,
+    FontWeight = FontWeights.SemiBold,
+    Foreground = TextPrimaryBrush,
+    VerticalAlignment = VerticalAlignment.Center
+   });
+   headerBar.Child = headerDock;
+   Grid.SetRow(headerBar, 0);
+   root.Children.Add(headerBar);
 
    Grid columns = new Grid();
    columns.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-   columns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
+   columns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
    columns.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-   // Left column: Basic colors + Custom colors
+   // Left column Cloud Card: Basic colors + Custom colors
    StackPanel leftColumn = new StackPanel { Orientation = Orientation.Vertical };
    leftColumn.Children.Add(MakeSectionTitle("基本颜色", new Thickness(0, 0, 0, 6)));
 
@@ -337,13 +392,13 @@ namespace AMLyrics {
 
    StackPanel customActions = new StackPanel {
     Orientation = Orientation.Horizontal,
-    Margin = new Thickness(0, 8, 0, 0)
+    Margin = new Thickness(0, 10, 0, 0)
    };
-   saveCustomColorButton = MakeDialogButton("保存到选中格", "将当前颜色保存到选中的自定义颜色格", buttonStyle, delegate {
+   saveCustomColorButton = MakeDialogButton("保存到选中格", "将当前颜色保存到选中的自定义颜色格", cardButtonStyle, delegate {
     ClickSaveCustomColor();
    });
    saveCustomColorButton.Margin = new Thickness(0, 0, 8, 0);
-   clearCustomColorButton = MakeDialogButton("清除此格", "清除当前选中的自定义颜色格", buttonStyle, delegate {
+   clearCustomColorButton = MakeDialogButton("清除此格", "清除当前选中的自定义颜色格", cardButtonStyle, delegate {
     ClickClearCustomColor();
    });
    clearCustomColorButton.Margin = new Thickness(0);
@@ -351,10 +406,11 @@ namespace AMLyrics {
    customActions.Children.Add(clearCustomColorButton);
    leftColumn.Children.Add(customActions);
 
-   Grid.SetColumn(leftColumn, 0);
-   columns.Children.Add(leftColumn);
+   Border leftCard = WrapCloudCard(leftColumn);
+   Grid.SetColumn(leftCard, 0);
+   columns.Children.Add(leftCard);
 
-   // Right column: 2D SV + Hue bar + Preview + HEX/RGB
+   // Right column Cloud Card: 2D SV + Hue bar + Preview + HEX/RGB
    StackPanel rightColumn = new StackPanel { Orientation = Orientation.Vertical };
 
    StackPanel pickerArea = new StackPanel { Orientation = Orientation.Horizontal };
@@ -379,7 +435,7 @@ namespace AMLyrics {
     Width = 38, Height = 30,
     Background = new SolidColorBrush(initialRgb),
     BorderBrush = SwatchInnerBorderBrush, BorderThickness = new Thickness(1),
-    CornerRadius = new CornerRadius(3),
+    CornerRadius = new CornerRadius(6),
     Cursor = Cursors.Hand,
     Focusable = true,
     ToolTip = string.Format("原色 {0}（点击还原）", FormatHex(initialRgb))
@@ -405,7 +461,7 @@ namespace AMLyrics {
    currentPreviewSwatch = new Border {
     Width = 38, Height = 30,
     BorderBrush = SwatchInnerBorderBrush, BorderThickness = new Thickness(1),
-    CornerRadius = new CornerRadius(3)
+    CornerRadius = new CornerRadius(6)
    };
    AutomationProperties.SetName(currentPreviewSwatch, "当前颜色预览");
    currCol.Children.Add(currentPreviewSwatch);
@@ -454,41 +510,58 @@ namespace AMLyrics {
    previewAndInputs.Children.Add(inputGrid);
 
    rightColumn.Children.Add(previewAndInputs);
-   Grid.SetColumn(rightColumn, 2);
-   columns.Children.Add(rightColumn);
+   Border rightCard = WrapCloudCard(rightColumn);
+   Grid.SetColumn(rightCard, 2);
+   columns.Children.Add(rightCard);
 
-   Grid.SetRow(columns, 0);
+   Grid.SetRow(columns, 1);
    root.Children.Add(columns);
 
-   // Bottom bar: OK / Cancel
+   // Bottom bar: OK / Cancel pills
    StackPanel footer = new StackPanel {
     Orientation = Orientation.Horizontal,
     HorizontalAlignment = HorizontalAlignment.Right,
     Margin = new Thickness(0, 14, 0, 0)
    };
+   Button cancelButton = MakeDialogButton("取消", "取消选色并关闭", buttonStyle, delegate {
+    DialogResult = false;
+    Close();
+   });
+   cancelButton.IsCancel = true;
+   cancelButton.MinWidth = 78;
+   cancelButton.Margin = new Thickness(0, 0, 8, 0);
+
    Button okButton = MakeDialogButton("确定", "确认选用当前颜色", CreatePrimaryButtonStyle(), delegate {
     CommitFocusedInputBeforeAccept();
     DialogResult = true;
     Close();
    });
    okButton.IsDefault = true;
-   okButton.MinWidth = 76;
-   okButton.Margin = new Thickness(0, 0, 8, 0);
+   okButton.MinWidth = 84;
+   okButton.FontWeight = FontWeights.SemiBold;
+   okButton.Margin = new Thickness(0);
 
-   Button cancelButton = MakeDialogButton("取消", "取消选色并关闭", buttonStyle, delegate {
-    DialogResult = false;
-    Close();
-   });
-   cancelButton.IsCancel = true;
-   cancelButton.MinWidth = 76;
-   cancelButton.Margin = new Thickness(0);
-
-   footer.Children.Add(okButton);
    footer.Children.Add(cancelButton);
-   Grid.SetRow(footer, 1);
+   footer.Children.Add(okButton);
+   Grid.SetRow(footer, 2);
    root.Children.Add(footer);
 
-   Content = root;
+   Border outerCard = new Border {
+    Background = PaperWhiteBrush,
+    CornerRadius = new CornerRadius(22),
+    BorderThickness = new Thickness(0),
+    Padding = new Thickness(18, 16, 18, 16),
+    Margin = new Thickness(18),
+    Effect = new DropShadowEffect {
+     Color = Colors.Black,
+     Opacity = 0.15,
+     BlurRadius = 20,
+     ShadowDepth = 2,
+     Direction = 270
+    },
+    Child = root
+   };
+   Content = outerCard;
 
    WireInputEvents();
    Loaded += (s, e) => {
@@ -1175,75 +1248,97 @@ namespace AMLyrics {
    return brush;
   }
 
+  static Border WrapCloudCard(UIElement child) {
+   return new Border {
+    Background = CloudCardBrush,
+    CornerRadius = new CornerRadius(16),
+    BorderThickness = new Thickness(0),
+    Effect = null,
+    Padding = new Thickness(14, 12, 14, 12),
+    Child = child
+   };
+  }
+
+  static Style CreateCircularCloseButtonStyle() {
+   Style style = new Style(typeof(Button));
+   style.Setters.Add(new Setter(Control.BackgroundProperty, CloudCardBrush));
+   style.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(0)));
+
+   ControlTemplate tpl = new ControlTemplate(typeof(Button));
+   FrameworkElementFactory border = new FrameworkElementFactory(typeof(Border));
+   border.Name = "bd";
+   border.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
+   border.SetValue(Border.CornerRadiusProperty, new CornerRadius(14));
+   FrameworkElementFactory presenter = new FrameworkElementFactory(typeof(ContentPresenter));
+   presenter.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+   presenter.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
+   border.AppendChild(presenter);
+   tpl.VisualTree = border;
+
+   Trigger hover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+   hover.Setters.Add(new Setter(Border.BackgroundProperty, SoftHoverBrush, "bd"));
+   tpl.Triggers.Add(hover);
+
+   style.Setters.Add(new Setter(Control.TemplateProperty, tpl));
+   return style;
+  }
+
   static Style CreateTextBoxStyle() {
    Style style = new Style(typeof(TextBox));
-   style.Setters.Add(new Setter(Control.BackgroundProperty, Brushes.White));
+   style.Setters.Add(new Setter(Control.BackgroundProperty, PaperWhiteBrush));
    style.Setters.Add(new Setter(Control.ForegroundProperty, TextPrimaryBrush));
    style.Setters.Add(new Setter(Control.BorderBrushProperty, SubtleBorderBrush));
    style.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(1)));
-   style.Setters.Add(new Setter(TextBoxBase.SelectionBrushProperty, CreateFrozenBrush(238, 151, 174)));
-   style.Setters.Add(new Setter(TextBoxBase.SelectionTextBrushProperty, CreateFrozenBrush(50, 28, 36)));
-
-   Trigger hover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
-   hover.SetValue(Control.BackgroundProperty, CreateFrozenBrush(255, 248, 250));
-   hover.SetValue(Control.BorderBrushProperty, CreateFrozenBrush(232, 142, 163));
-   style.Triggers.Add(hover);
+   style.Setters.Add(new Setter(TextBoxBase.SelectionBrushProperty, MetricBlueBrush));
+   style.Setters.Add(new Setter(TextBoxBase.SelectionTextBrushProperty, PaperWhiteBrush));
 
    Trigger focus = new Trigger { Property = UIElement.IsKeyboardFocusWithinProperty, Value = true };
-   focus.SetValue(Control.BackgroundProperty, CreateFrozenBrush(255, 248, 250));
-   focus.SetValue(Control.BorderBrushProperty, CreateFrozenBrush(204, 78, 108));
+   focus.Setters.Add(new Setter(Control.BorderBrushProperty, MetricBlueBrush));
    style.Triggers.Add(focus);
-
-   Trigger selected = new Trigger { Property = TextBoxBase.IsSelectionActiveProperty, Value = true };
-   selected.SetValue(TextBoxBase.SelectionBrushProperty, CreateFrozenBrush(204, 78, 108));
-   selected.SetValue(TextBoxBase.SelectionTextBrushProperty, Brushes.White);
-   style.Triggers.Add(selected);
 
    return style;
   }
 
   static Style CreateButtonStyle() {
-   Style style = new Style(typeof(Button));
-   style.Setters.Add(new Setter(Control.BackgroundProperty, CreateFrozenBrush(248, 248, 250)));
-   style.Setters.Add(new Setter(Control.ForegroundProperty, TextPrimaryBrush));
-   style.Setters.Add(new Setter(Control.BorderBrushProperty, SubtleBorderBrush));
-   style.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(1)));
-   AddCommonButtonTriggers(style);
-   return style;
+   return CreatePillButtonStyle(CloudCardBrush, TextPrimaryBrush, SoftHoverBrush);
+  }
+
+  static Style CreateCardButtonStyle() {
+   return CreatePillButtonStyle(PaperWhiteBrush, TextPrimaryBrush, SoftHoverBrush);
   }
 
   static Style CreatePrimaryButtonStyle() {
-   Style style = new Style(typeof(Button));
-   style.Setters.Add(new Setter(Control.BackgroundProperty, CreateFrozenBrush(255, 235, 241)));
-   style.Setters.Add(new Setter(Control.ForegroundProperty, CreateFrozenBrush(125, 42, 67)));
-   style.Setters.Add(new Setter(Control.BorderBrushProperty, CreateFrozenBrush(204, 78, 108)));
-   style.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(1)));
-   AddCommonButtonTriggers(style);
-   return style;
+   return CreatePillButtonStyle(CharcoalBrush, CloudCardBrush, CharcoalHoverBrush);
   }
 
-  static void AddCommonButtonTriggers(Style style) {
+  static Style CreatePillButtonStyle(Brush bg, Brush fg, Brush hoverBg) {
+   Style style = new Style(typeof(Button));
+   style.Setters.Add(new Setter(Control.BackgroundProperty, bg));
+   style.Setters.Add(new Setter(Control.ForegroundProperty, fg));
+   style.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(0)));
+
+   ControlTemplate tpl = new ControlTemplate(typeof(Button));
+   FrameworkElementFactory border = new FrameworkElementFactory(typeof(Border));
+   border.Name = "bd";
+   border.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
+   border.SetValue(Border.CornerRadiusProperty, new CornerRadius(14));
+   border.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Control.PaddingProperty));
+   FrameworkElementFactory presenter = new FrameworkElementFactory(typeof(ContentPresenter));
+   presenter.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+   presenter.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
+   border.AppendChild(presenter);
+   tpl.VisualTree = border;
+
    Trigger hover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
-   hover.SetValue(Control.BackgroundProperty, CreateFrozenBrush(255, 244, 247));
-   hover.SetValue(Control.BorderBrushProperty, CreateFrozenBrush(232, 142, 163));
-   style.Triggers.Add(hover);
-
-   Trigger focus = new Trigger { Property = UIElement.IsKeyboardFocusWithinProperty, Value = true };
-   focus.SetValue(Control.BackgroundProperty, CreateFrozenBrush(255, 235, 241));
-   focus.SetValue(Control.BorderBrushProperty, CreateFrozenBrush(204, 78, 108));
-   style.Triggers.Add(focus);
-
-   Trigger pressed = new Trigger { Property = ButtonBase.IsPressedProperty, Value = true };
-   pressed.SetValue(Control.BackgroundProperty, CreateFrozenBrush(238, 204, 214));
-   pressed.SetValue(Control.BorderBrushProperty, NoticeAccentBrush);
-   style.Triggers.Add(pressed);
+   hover.Setters.Add(new Setter(Border.BackgroundProperty, hoverBg, "bd"));
+   tpl.Triggers.Add(hover);
 
    Trigger disabled = new Trigger { Property = UIElement.IsEnabledProperty, Value = false };
-   disabled.SetValue(Control.BackgroundProperty, CreateFrozenBrush(244, 245, 247));
-   disabled.SetValue(Control.ForegroundProperty, CreateFrozenBrush(150, 153, 162));
-   disabled.SetValue(Control.BorderBrushProperty, CreateFrozenBrush(210, 212, 218));
-   disabled.SetValue(Control.OpacityProperty, 0.78);
-   style.Triggers.Add(disabled);
+   disabled.Setters.Add(new Setter(UIElement.OpacityProperty, 0.45, "bd"));
+   tpl.Triggers.Add(disabled);
+
+   style.Setters.Add(new Setter(Control.TemplateProperty, tpl));
+   return style;
   }
  }
 }

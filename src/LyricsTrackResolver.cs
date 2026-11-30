@@ -7,9 +7,14 @@ namespace AMLyrics {
   public string Primary = "";
   public string Secondary = "";
   public string Tertiary = "";
+  public bool ShowSecondary = true;
   public bool ShowTertiary;
   public bool HasTranslation;
   public bool HasRomanization;
+  public string BackgroundVocals = "";
+  public string AgentId = "";
+  public bool IsSecondaryAgent;
+  public bool HasDuetAgents;
  }
 
  public static class LyricsTrackResolver {
@@ -51,27 +56,71 @@ namespace AMLyrics {
   }
 
   public static ResolvedLyricTracks Resolve(LyricDocument doc, int index, bool showTranslation, bool showRomanization) {
-   return ResolveLines(doc == null ? null : doc.Lines, index, showTranslation, showRomanization);
+   return Resolve(doc, index, showTranslation, showRomanization, LyricsLineCountMode.Double, true);
+  }
+
+  public static ResolvedLyricTracks Resolve(
+   LyricDocument doc,
+   int index,
+   bool showTranslation,
+   bool showRomanization,
+   LyricsLineCountMode lineCountMode,
+   bool backgroundVocalsEnabled = true) {
+   return ResolveLines(
+    doc == null ? null : doc.Lines,
+    index,
+    showTranslation,
+    showRomanization,
+    lineCountMode,
+    backgroundVocalsEnabled,
+    doc != null && doc.HasDuetAgents);
   }
 
   public static ResolvedLyricTracks ResolveLines(IList<LyricLine> lines, int index, bool showTranslation, bool showRomanization) {
+   return ResolveLines(lines, index, showTranslation, showRomanization, LyricsLineCountMode.Double, true, false);
+  }
+
+  public static ResolvedLyricTracks ResolveLines(
+   IList<LyricLine> lines,
+   int index,
+   bool showTranslation,
+   bool showRomanization,
+   LyricsLineCountMode lineCountMode,
+   bool backgroundVocalsEnabled = true,
+   bool hasDuetAgents = false) {
    var result = new ResolvedLyricTracks();
+   bool singleMode = lineCountMode == LyricsLineCountMode.Single;
+   result.ShowSecondary = !singleMode;
    if (lines == null || lines.Count == 0) {
+    result.HasDuetAgents = hasDuetAgents;
     return result;
    }
 
    bool hasTranslation = false;
    bool hasRomanization = false;
+   bool detectedDuet = hasDuetAgents;
+   string firstAgentId = null;
    for (int i = 0; i < lines.Count; i++) {
+    LyricLine item = lines[i];
+    if (item == null) continue;
     string p, r, t;
-    ExtractParts(lines[i], out p, out r, out t);
+    ExtractParts(item, out p, out r, out t);
     if (t.Length > 0) hasTranslation = true;
     if (r.Length > 0) hasRomanization = true;
-    if (hasTranslation && hasRomanization) break;
+    if (!detectedDuet) {
+     if (item.IsSecondaryAgent) {
+      detectedDuet = true;
+     } else if (!string.IsNullOrWhiteSpace(item.AgentId)) {
+      string id = item.AgentId.Trim();
+      if (firstAgentId == null) firstAgentId = id;
+      else if (!string.Equals(firstAgentId, id, StringComparison.OrdinalIgnoreCase)) detectedDuet = true;
+     }
+    }
    }
 
    result.HasTranslation = hasTranslation;
    result.HasRomanization = hasRomanization;
+   result.HasDuetAgents = detectedDuet;
 
    string orig = "";
    string rom = "";
@@ -79,51 +128,64 @@ namespace AMLyrics {
    if (index < 0) {
     orig = "前奏";
    } else if (index >= 0 && index < lines.Count) {
-    ExtractParts(lines[index], out orig, out rom, out trans);
+    LyricLine active = lines[index];
+    ExtractParts(active, out orig, out rom, out trans);
     if (orig.Length == 0) orig = "间奏";
+    if (active != null) {
+     result.AgentId = (active.AgentId ?? "").Trim();
+     result.IsSecondaryAgent = active.IsSecondaryAgent;
+     result.BackgroundVocals = backgroundVocalsEnabled ? (active.BackgroundVocals ?? "").Trim() : "";
+    }
    }
 
    string nextOrig = "";
-   if (index + 1 >= 0 && index + 1 < lines.Count) {
+   if (!singleMode && index + 1 >= 0 && index + 1 < lines.Count) {
     string nextRom, nextTrans;
     ExtractParts(lines[index + 1], out nextOrig, out nextRom, out nextTrans);
    }
 
    if (!showTranslation && !showRomanization) {
     result.Primary = orig;
-    result.Secondary = nextOrig;
+    result.Secondary = singleMode ? "" : nextOrig;
     result.Tertiary = "";
+    result.ShowSecondary = !singleMode;
     result.ShowTertiary = false;
    } else if (showTranslation && !showRomanization) {
     result.Primary = orig;
-    result.Secondary = trans.Length > 0 ? trans : nextOrig;
+    result.Secondary = trans.Length > 0 ? trans : (singleMode ? "" : nextOrig);
     result.Tertiary = "";
+    result.ShowSecondary = !singleMode || trans.Length > 0;
     result.ShowTertiary = false;
    } else if (!showTranslation && showRomanization) {
     result.Primary = orig;
-    result.Secondary = rom.Length > 0 ? rom : nextOrig;
+    result.Secondary = rom.Length > 0 ? rom : (singleMode ? "" : nextOrig);
     result.Tertiary = "";
+    result.ShowSecondary = !singleMode || rom.Length > 0;
     result.ShowTertiary = false;
    } else {
     if (rom.Length > 0 && trans.Length > 0) {
      result.Primary = orig;
      result.Secondary = rom;
      result.Tertiary = trans;
+     result.ShowSecondary = true;
      result.ShowTertiary = true;
     } else if (trans.Length > 0) {
      result.Primary = orig;
      result.Secondary = trans;
      result.Tertiary = "";
+     result.ShowSecondary = true;
      result.ShowTertiary = false;
     } else if (rom.Length > 0) {
      result.Primary = orig;
      result.Secondary = rom;
      result.Tertiary = "";
+     result.ShowSecondary = true;
      result.ShowTertiary = false;
     } else {
      result.Primary = orig;
-     result.Secondary = nextOrig;
+     result.Secondary = singleMode ? "" : nextOrig;
      result.Tertiary = "";
+     result.ShowSecondary = !singleMode;
      result.ShowTertiary = false;
     }
    }

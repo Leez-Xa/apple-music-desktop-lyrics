@@ -50,28 +50,41 @@ function Get-LyricBands($Image) {
 
 function Assert-HoverToolbar($Toolbar, [string]$Label) {
  $width = $Toolbar.Width
- if ($width -ne 108) { throw "${Label}: expected a 108px-wide popup-root image, got ${width}px." }
- $pixels = $Toolbar.Pixels
- $buttons = 0
- $firstColumn = -1
- $lastColumn = -1
- $hasPreviousColumn = $false
- for ($column = 0; $column -lt $width; $column++) {
-  $hasColumn = $false
-  for ($row = 0; $row -lt $Toolbar.Height; $row++) {
-   if ($pixels[($row * $width + $column) * 4 + 3] -ne 0) { $hasColumn = $true; break }
-  }
-  if ($hasColumn) {
-   if ($firstColumn -lt 0) { $firstColumn = $column }
-   $lastColumn = $column
-   if (-not $hasPreviousColumn) { $buttons++ }
-  }
-  $hasPreviousColumn = $hasColumn
+ $height = $Toolbar.Height
+ if ($width -lt 100 -or $width -gt 180 -or $height -lt 36 -or $height -gt 76) {
+  throw "${Label}: expected Bevel capsule popup-root dimensions within 100-180x36-76px, got ${width}x${height}px."
  }
- if ($buttons -ne 3) { throw "${Label}: expected three separate visible toolbar buttons, found $buttons." }
- $rightClearance = $width - 1 - $lastColumn
- if ($firstColumn -lt 1 -or $rightClearance -lt 1 -or [math]::Abs($firstColumn - $rightClearance) -gt 2) {
-  throw "${Label}: toolbar buttons are clipped or not centered in the popup image."
+ $pixels = $Toolbar.Pixels
+ $capsuleFirst = -1
+ $capsuleLast = -1
+ $iconClusters = 0
+ $hasPreviousIconCol = $false
+ for ($column = 0; $column -lt $width; $column++) {
+  $hasCapsuleCol = $false
+  $hasIconCol = $false
+  for ($row = 0; $row -lt $height; $row++) {
+   $off = ($row * $width + $column) * 4
+   $b = $pixels[$off]
+   $g = $pixels[$off + 1]
+   $r = $pixels[$off + 2]
+   $a = $pixels[$off + 3]
+   if ($a -ge 180) {
+    $hasCapsuleCol = $true
+    if ($r -ge 150 -and $g -ge 155 -and $b -ge 165) { $hasIconCol = $true }
+   }
+  }
+  if ($hasCapsuleCol) {
+   if ($capsuleFirst -lt 0) { $capsuleFirst = $column }
+   $capsuleLast = $column
+  }
+  if ($hasIconCol -and -not $hasPreviousIconCol) { $iconClusters++ }
+  $hasPreviousIconCol = $hasIconCol
+ }
+ if ($capsuleFirst -lt 0) { throw "${Label}: Bevel capsule toolbar body not detected." }
+ if ($iconClusters -ne 3) { throw "${Label}: expected three separate bright Cloud Card vector icons inside the Bevel capsule, found $iconClusters." }
+ $rightClearance = $width - 1 - $capsuleLast
+ if ($capsuleFirst -lt 1 -or $rightClearance -lt 1 -or [math]::Abs($capsuleFirst - $rightClearance) -gt 4) {
+  throw "${Label}: Bevel capsule toolbar is clipped or not centered in the popup image (left=$capsuleFirst, right=$rightClearance)."
  }
 }
 

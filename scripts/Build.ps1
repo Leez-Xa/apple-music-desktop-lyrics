@@ -20,10 +20,10 @@ foreach ($reference in $references) {
  $arguments += '/reference:' + $path
 }
 $sources = @(
- 'AmllTtmlLyricsProvider.cs', 'AppleMusicNativeLyrics.cs', 'Contracts.cs', 'DesktopPlacement.cs', 'HostIpc.cs',
+ 'AmllTtmlLyricsProvider.cs', 'AppleMusicCacheLyricsProvider.cs', 'AppleMusicNativeLyrics.cs', 'Contracts.cs', 'DesktopPlacement.cs', 'HostIpc.cs',
  'KoreanRomanizer.cs', 'KrcParser.cs', 'KugouLyricsProvider.cs', 'LiveVerification.cs', 'LrclibLyrics.cs',
  'Lyrics.cs', 'LyricsAutoCalibrator.cs', 'LyricsColorPickerDialog.cs', 'LyricsHitTestBridge.cs', 'LyricsLayout.cs',
- 'LyricsOverlayChrome.cs', 'LyricsOverlayHover.cs', 'LyricsPreferencesStore.cs', 'LyricsSettingsPanel.cs',
+ 'LyricsOverlayChrome.cs', 'LyricsOverlayHover.cs', 'LyricsPreferencesStore.cs', 'LyricsRetimer.cs', 'LyricsSettingsPanel.cs',
  'LyricsTrackResolver.cs', 'LyricsUiContracts.cs', 'LyricsWindow.cs', 'MediaSource.cs',
  'MultiSourceLyricsProvider.cs', 'PlaybackClock.cs', 'ProcessJobGuard.cs', 'Program.cs', 'WindowBehavior.cs', 'WordLyricsParsers.cs'
 )

@@ -14,6 +14,10 @@ namespace AMLyrics {
   public bool TimelineReliable;
   public string Status = "Waiting";
   public string Message = "等待 Apple Music";
+  public string PlaybackStatus = "";
+  public bool CanPlayPause;
+  public bool CanPrevious;
+  public bool CanNext;
   public DateTime ReceivedAtUtc = DateTime.UtcNow;
   public DateTime TimelineUpdatedUtc = DateTime.MinValue;
   public double RawPositionSeconds;
@@ -49,6 +53,7 @@ namespace AMLyrics {
  }
  public sealed class LyricTiming {
   public const double DefaultLeadSeconds = 1.5;
+  public const double NativeDefaultLeadSeconds = 1.2;
   public const double MaxRelativeOffsetSeconds = 15.0;
   public const double MinOffsetSeconds = DefaultLeadSeconds - MaxRelativeOffsetSeconds;
   public const double MaxOffsetSeconds = DefaultLeadSeconds + MaxRelativeOffsetSeconds;
@@ -60,9 +65,12 @@ namespace AMLyrics {
    return baseKey + "||" + providerId.Trim().ToLowerInvariant();
   }
   public static double GetDefaultLeadSeconds(string providerId) {
-   if (!string.IsNullOrWhiteSpace(providerId) &&
-       string.Equals(providerId.Trim(), "amll", StringComparison.OrdinalIgnoreCase)) {
-    return 0.0;
+   if (!string.IsNullOrWhiteSpace(providerId)) {
+    string trimmed = providerId.Trim();
+    if (string.Equals(trimmed, "amll", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(trimmed, "apple_cache", StringComparison.OrdinalIgnoreCase)) {
+     return NativeDefaultLeadSeconds;
+    }
    }
    return DefaultLeadSeconds;
   }

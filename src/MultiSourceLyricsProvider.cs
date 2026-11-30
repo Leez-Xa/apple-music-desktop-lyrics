@@ -1053,9 +1053,15 @@ namespace AMLyrics {
   readonly List<IOnlineLyricsSource> sources;
   readonly TimeSpan perSourceTimeout;
   readonly bool enableFastFirst;
+  readonly AppleMusicCacheLyricsProvider appleCacheProvider;
+  readonly bool ownsAppleCacheProvider;
   readonly object gate = new object();
   readonly Dictionary<string, CachedEntry> cache = new Dictionary<string, CachedEntry>(StringComparer.Ordinal);
   readonly Dictionary<string, string> preferredSources = new Dictionary<string, string>(StringComparer.Ordinal);
+
+  public event Action<TrackSnapshot, LyricDocument> NativeCacheArrived;
+
+  public AppleMusicCacheLyricsProvider AppleCacheProvider { get { return appleCacheProvider; } }
 
   public LrclibLyricsProvider LrclibProvider {
    get {
@@ -1068,7 +1074,7 @@ namespace AMLyrics {
   }
 
   public MultiSourceLyricsProvider()
-   : this(CreateDefaultSources(), TimeSpan.FromSeconds(4.5), true) {
+   : this(CreateDefaultSources(), TimeSpan.FromSeconds(4.5), true, new AppleMusicCacheLyricsProvider(), true) {
    for (int i = 0; i < sources.Count; i++) {
     var amll = sources[i] as AmllTtmlLyricsProvider;
     if (amll != null) amll.PrewarmIndex();
@@ -1086,10 +1092,28 @@ namespace AMLyrics {
   }
 
   public MultiSourceLyricsProvider(IEnumerable<IOnlineLyricsSource> sources, TimeSpan? perSourceTimeout = null)
-   : this(sources, perSourceTimeout, false) {
+   : this(sources, perSourceTimeout, false, null, false) {
   }
 
-  internal MultiSourceLyricsProvider(IEnumerable<IOnlineLyricsSource> sources, TimeSpan? perSourceTimeout, bool enableFastFirst) {
+  public MultiSourceLyricsProvider(
+   IEnumerable<IOnlineLyricsSource> sources,
+   TimeSpan? perSourceTimeout,
+   AppleMusicCacheLyricsProvider appleCacheProvider,
+   bool enableFastFirst = false)
+   : this(sources, perSourceTimeout, enableFastFirst, appleCacheProvider, false) {
+  }
+
+  internal MultiSourceLyricsProvider(IEnumerable<IOnlineLyricsSource> sources, TimeSpan? perSourceTimeout, bool enableFastFirst)
+   : this(sources, perSourceTimeout, enableFastFirst, null, false) {
+  }
+
+  MultiSourceLyricsProvider(
+   IEnumerable<IOnlineLyricsSource> sources,
+   TimeSpan? perSourceTimeout,
+   bool enableFastFirst,
+   AppleMusicCacheLyricsProvider appleCacheProvider,
+   bool ownsAppleCacheProvider) {
+
    this.sources = new List<IOnlineLyricsSource>();
    if (sources != null) {
     foreach (IOnlineLyricsSource src in sources) {
@@ -1100,6 +1124,95 @@ namespace AMLyrics {
     ? perSourceTimeout.Value
     : TimeSpan.FromSeconds(4.5);
    this.enableFastFirst = enableFastFirst;
+   this.appleCacheProvider = appleCacheProvider;
+   this.ownsAppleCacheProvider = ownsAppleCacheProvider;
+   if (this.appleCacheProvider != null) {
+    this.appleCacheProvider.NativeCacheArrived += OnAppleNativeCacheArrived;
+   }
+  }
+
+  public void StartNativeCacheWatching() {
+   if (appleCacheProvider != null) appleCacheProvider.StartWatching();
+  }
+
+  public void StopNativeCacheWatching() {
+   if (appleCacheProvider != null) appleCacheProvider.StopWatching();
+  }
+
+  void OnAppleNativeCacheArrived(TrackSnapshot track, LyricDocument nativeDoc) {
+   LyricDocument updated = HandleNativeCacheArrived(track, nativeDoc);
+   if (updated == null) return;
+   Action<TrackSnapshot, LyricDocument> handler = NativeCacheArrived;
+   if (handler != null) {
+    try {
+     handler(track, updated);
+    } catch (Exception) {
+    }
+   }
+  }
+
+  public LyricDocument HandleNativeCacheArrived(TrackSnapshot track, LyricDocument nativeDoc) {
+   if (track == null || nativeDoc == null || nativeDoc.Lines == null || nativeDoc.Lines.Count == 0) {
+    return null;
+   }
+   LyricsMetadata metadata = LyricsMetadata.FromTrack(track);
+   if (metadata.Title.Length == 0 || metadata.Duration <= 0) return null;
+
+   nativeDoc.ProviderId = AppleMusicCacheLyricsProvider.CacheProviderId;
+   if (string.IsNullOrWhiteSpace(nativeDoc.Source)) {
+    nativeDoc.Source = AppleMusicCacheLyricsProvider.CacheDisplayName;
+   }
+   nativeDoc.IsNativeAppleCache = true;
+
+   string key = BuildCacheKey(track, metadata.Duration);
+   var rawList = new List<SourceCandidate>();
+   rawList.Add(new SourceCandidate {
+    ProviderId = AppleMusicCacheLyricsProvider.CacheProviderId,
+    DisplayName = AppleMusicCacheLyricsProvider.CacheDisplayName,
+    Document = nativeDoc
+   });
+
+   string preferredProviderId = "";
+   bool hadSearchedAll = false;
+   lock (gate) {
+    preferredSources.TryGetValue(track.Key, out preferredProviderId);
+    CachedEntry existing;
+    if (cache.TryGetValue(key, out existing) && existing.Candidates != null) {
+     hadSearchedAll = existing.HasSearchedAll;
+     for (int i = 0; i < existing.Candidates.Count; i++) {
+      SourceCandidate c = existing.Candidates[i];
+      if (c == null || c.Document == null || c.Document.Lines == null || c.Document.Lines.Count == 0) continue;
+      if (string.Equals(c.ProviderId, AppleMusicCacheLyricsProvider.CacheProviderId, StringComparison.OrdinalIgnoreCase)) continue;
+      rawList.Add(c);
+     }
+    }
+   }
+
+   List<SourceCandidate> formattedCandidates = BuildFormattedCandidates(rawList, metadata);
+   if (formattedCandidates.Count == 0) return null;
+
+   int selectedIndex = 0;
+   if (!string.IsNullOrWhiteSpace(preferredProviderId) &&
+       !string.Equals(preferredProviderId, AppleMusicCacheLyricsProvider.CacheProviderId, StringComparison.OrdinalIgnoreCase)) {
+    int foundIndex = formattedCandidates.FindIndex(c => string.Equals(c.ProviderId, preferredProviderId, StringComparison.OrdinalIgnoreCase));
+    if (foundIndex >= 0) selectedIndex = foundIndex;
+   }
+
+   LyricDocument selectedDoc = formattedCandidates[selectedIndex].Document;
+   lock (gate) {
+    CachedEntry current;
+    if (!cache.TryGetValue(key, out current)) {
+     current = new CachedEntry();
+     if (cache.Count >= 128) cache.Clear();
+     cache[key] = current;
+    }
+    current.Candidates = formattedCandidates;
+    current.SelectedIndex = selectedIndex;
+    current.Document = selectedDoc;
+    current.Expires = DateTime.UtcNow.AddMinutes(720);
+    current.HasSearchedAll = current.HasSearchedAll || hadSearchedAll;
+   }
+   return selectedDoc;
   }
 
   static string BuildCacheKey(TrackSnapshot track, double duration) {
@@ -1107,12 +1220,13 @@ namespace AMLyrics {
   }
 
   static int GetProviderPriority(string providerId) {
-   if (string.Equals(providerId, "amll", StringComparison.OrdinalIgnoreCase)) return 0;
-   if (string.Equals(providerId, "kugou", StringComparison.OrdinalIgnoreCase)) return 1;
-   if (string.Equals(providerId, "qq", StringComparison.OrdinalIgnoreCase)) return 2;
-   if (string.Equals(providerId, "netease", StringComparison.OrdinalIgnoreCase)) return 3;
-   if (string.Equals(providerId, "lrclib", StringComparison.OrdinalIgnoreCase)) return 4;
-   return 5;
+   if (string.Equals(providerId, AppleMusicCacheLyricsProvider.CacheProviderId, StringComparison.OrdinalIgnoreCase)) return 0;
+   if (string.Equals(providerId, "amll", StringComparison.OrdinalIgnoreCase)) return 1;
+   if (string.Equals(providerId, "kugou", StringComparison.OrdinalIgnoreCase)) return 2;
+   if (string.Equals(providerId, "qq", StringComparison.OrdinalIgnoreCase)) return 3;
+   if (string.Equals(providerId, "netease", StringComparison.OrdinalIgnoreCase)) return 4;
+   if (string.Equals(providerId, "lrclib", StringComparison.OrdinalIgnoreCase)) return 5;
+   return 6;
   }
 
   static string FormatSourceLabel(string displayName, LyricDocument doc, LyricsMetadata metadata, int index, int totalCount) {
@@ -1139,7 +1253,12 @@ namespace AMLyrics {
     Lines = sourceDoc.Lines,
     IsSynchronized = sourceDoc.IsSynchronized,
     ProviderId = providerId,
-    Source = formattedSource
+    Source = formattedSource,
+    HasDuetAgents = sourceDoc.HasDuetAgents,
+    IsNativeAppleCache = sourceDoc.IsNativeAppleCache,
+    AppliedSimplifiedReplacement = sourceDoc.AppliedSimplifiedReplacement,
+    RetimedFromNative = sourceDoc.RetimedFromNative,
+    DocumentDurationSeconds = sourceDoc.DocumentDurationSeconds
    };
   }
 
@@ -1244,9 +1363,63 @@ namespace AMLyrics {
    lock (gate) {
     CachedEntry cached;
     if (cache.TryGetValue(key, out cached) && cached.Expires > DateTime.UtcNow) {
+     if (appleCacheProvider != null && cached.Document != null && !cached.Document.IsNativeAppleCache) {
+      appleCacheProvider.SetActiveTrack(track, cached.Document);
+     }
      return cached.Document;
     }
     preferredSources.TryGetValue(track.Key, out preferredProviderId);
+   }
+
+   var completedResults = new List<SourceCandidate>(sources.Count + 1);
+
+   // Priority 0: synchronous (<15ms) Apple Music native cache check before online race.
+   if (appleCacheProvider != null) {
+    appleCacheProvider.SetActiveTrack(track, null);
+    LyricDocument nativeDoc = appleCacheProvider.TryGetCachedLyrics(track);
+    if (nativeDoc != null && nativeDoc.Lines != null && nativeDoc.Lines.Count > 0) {
+     var nativeCandidate = new SourceCandidate {
+      ProviderId = AppleMusicCacheLyricsProvider.CacheProviderId,
+      DisplayName = AppleMusicCacheLyricsProvider.CacheDisplayName,
+      Document = nativeDoc
+     };
+     completedResults.Add(nativeCandidate);
+
+     bool preferNative = string.IsNullOrWhiteSpace(preferredProviderId) ||
+      string.Equals(preferredProviderId, AppleMusicCacheLyricsProvider.CacheProviderId, StringComparison.OrdinalIgnoreCase);
+     if (preferNative) {
+      List<SourceCandidate> immediateFormatted = BuildFormattedCandidates(completedResults, metadata);
+      LyricDocument immediateDoc = immediateFormatted.Count > 0 ? immediateFormatted[0].Document : null;
+      var immediateEntry = new CachedEntry {
+       Document = immediateDoc,
+       Expires = DateTime.UtcNow.AddMinutes(720),
+       Candidates = immediateFormatted,
+       SelectedIndex = 0,
+       HasSearchedAll = sources.Count == 0
+      };
+      lock (gate) {
+       if (cache.Count >= 128) cache.Clear();
+       cache[key] = immediateEntry;
+      }
+
+      if (sources.Count > 0) {
+       var bgTasks = new List<Task<List<SourceCandidate>>>(sources.Count);
+       for (int i = 0; i < sources.Count; i++) {
+        bgTasks.Add(FetchSourceCandidatesIsolatedAsync(sources[i], track, CancellationToken.None));
+       }
+       var ignoredBg = CompleteRemainingInBackgroundAsync(
+        key,
+        immediateEntry,
+        metadata,
+        completedResults,
+        bgTasks,
+        AppleMusicCacheLyricsProvider.CacheProviderId,
+        0);
+      }
+
+      return immediateDoc;
+     }
+    }
    }
 
    var tasks = new List<Task<List<SourceCandidate>>>(sources.Count);
@@ -1254,7 +1427,6 @@ namespace AMLyrics {
     tasks.Add(FetchSourceCandidatesIsolatedAsync(sources[i], track, cancellationToken));
    }
 
-   var completedResults = new List<SourceCandidate>(sources.Count);
    var pending = new List<Task<List<SourceCandidate>>>(tasks);
    bool returnedEarly = false;
 
@@ -1354,6 +1526,10 @@ namespace AMLyrics {
     cache[key] = entry;
    }
 
+   if (appleCacheProvider != null && selectedDoc != null && !selectedDoc.IsNativeAppleCache) {
+    appleCacheProvider.SetActiveTrack(track, selectedDoc);
+   }
+
    if (returnedEarly && pending.Count > 0) {
     string currentSelectedProviderId = totalCount > 0 ? formattedCandidates[selectedIndex].ProviderId : "";
     int currentSelectedRecordId = totalCount > 0 ? formattedCandidates[selectedIndex].RecordId : 0;
@@ -1366,18 +1542,42 @@ namespace AMLyrics {
   static List<SourceCandidate> BuildFormattedCandidates(IEnumerable<SourceCandidate> rawResults, LyricsMetadata metadata) {
    var deduped = new List<SourceCandidate>();
    var seenCandidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+   LyricDocument nativeDoc = null;
    if (rawResults != null) {
     foreach (SourceCandidate sc in rawResults) {
      if (sc == null || sc.Document == null || sc.Document.Lines == null || sc.Document.Lines.Count == 0) continue;
      string candidateKey = sc.ProviderId + "|" + (sc.RecordId > 0 ? sc.RecordId.ToString(CultureInfo.InvariantCulture) : "best");
      if (!seenCandidates.Add(candidateKey)) continue;
      deduped.Add(sc);
+     if (nativeDoc == null &&
+         sc.Document.IsSynchronized &&
+         (sc.Document.IsNativeAppleCache || string.Equals(sc.ProviderId, AppleMusicCacheLyricsProvider.CacheProviderId, StringComparison.OrdinalIgnoreCase))) {
+      nativeDoc = sc.Document;
+     }
+    }
+   }
+
+   if (nativeDoc != null) {
+    for (int i = 0; i < deduped.Count; i++) {
+     SourceCandidate sc = deduped[i];
+     if (string.Equals(sc.ProviderId, AppleMusicCacheLyricsProvider.CacheProviderId, StringComparison.OrdinalIgnoreCase)) continue;
+     if (!sc.Document.IsSynchronized || sc.Document.RetimedFromNative) continue;
+     LyricDocument retimed = LyricsRetimer.RetimeToNative(nativeDoc, sc.Document);
+     if (retimed != null) {
+      deduped[i] = new SourceCandidate {
+       ProviderId = sc.ProviderId,
+       DisplayName = sc.DisplayName,
+       RecordId = sc.RecordId,
+       Document = retimed
+      };
+     }
     }
    }
 
    var ordered = deduped
     .Select((sc, idx) => new { Candidate = sc, Order = idx })
-    .OrderByDescending(x => string.Equals(x.Candidate.ProviderId, "amll", StringComparison.OrdinalIgnoreCase) && x.Candidate.Document.IsSynchronized)
+    .OrderByDescending(x => string.Equals(x.Candidate.ProviderId, AppleMusicCacheLyricsProvider.CacheProviderId, StringComparison.OrdinalIgnoreCase) && x.Candidate.Document.IsSynchronized)
+    .ThenByDescending(x => string.Equals(x.Candidate.ProviderId, "amll", StringComparison.OrdinalIgnoreCase) && x.Candidate.Document.IsSynchronized)
     .ThenByDescending(x => x.Candidate.Document.IsWordSynchronized)
     .ThenByDescending(x => x.Candidate.Document.IsSynchronized)
     .ThenBy(x => GetProviderPriority(x.Candidate.ProviderId))
@@ -1425,22 +1625,42 @@ namespace AMLyrics {
     }
    }
 
-   List<SourceCandidate> updatedCandidates = BuildFormattedCandidates(merged, metadata);
    lock (gate) {
     CachedEntry current;
     if (!cache.TryGetValue(cacheKey, out current) || !ReferenceEquals(current, targetEntry)) {
      return;
     }
+
+    string effectiveProviderId = displayedProviderId;
+    int effectiveRecordId = displayedRecordId;
+    if (current.Candidates != null && current.Candidates.Count > 0) {
+     if (current.SelectedIndex >= 0 && current.SelectedIndex < current.Candidates.Count) {
+      SourceCandidate curSel = current.Candidates[current.SelectedIndex];
+      if (curSel != null && !string.IsNullOrWhiteSpace(curSel.ProviderId)) {
+       effectiveProviderId = curSel.ProviderId;
+       effectiveRecordId = curSel.RecordId;
+      }
+     }
+     for (int i = 0; i < current.Candidates.Count; i++) {
+      SourceCandidate existingCand = current.Candidates[i];
+      if (existingCand != null &&
+          string.Equals(existingCand.ProviderId, AppleMusicCacheLyricsProvider.CacheProviderId, StringComparison.OrdinalIgnoreCase)) {
+       merged.Add(existingCand);
+      }
+     }
+    }
+
+    List<SourceCandidate> updatedCandidates = BuildFormattedCandidates(merged, metadata);
     current.Candidates = updatedCandidates;
     if (updatedCandidates.Count > 0) {
      int keepIndex = -1;
-     if (displayedRecordId > 0) {
+     if (effectiveRecordId > 0) {
       keepIndex = updatedCandidates.FindIndex(c =>
-       string.Equals(c.ProviderId, displayedProviderId, StringComparison.OrdinalIgnoreCase) &&
-       c.RecordId == displayedRecordId);
+       string.Equals(c.ProviderId, effectiveProviderId, StringComparison.OrdinalIgnoreCase) &&
+       c.RecordId == effectiveRecordId);
      }
      if (keepIndex < 0) {
-      keepIndex = updatedCandidates.FindIndex(c => string.Equals(c.ProviderId, displayedProviderId, StringComparison.OrdinalIgnoreCase));
+      keepIndex = updatedCandidates.FindIndex(c => string.Equals(c.ProviderId, effectiveProviderId, StringComparison.OrdinalIgnoreCase));
      }
      current.SelectedIndex = keepIndex >= 0 ? keepIndex : 0;
      current.Document = updatedCandidates[current.SelectedIndex].Document;
@@ -1498,6 +1718,18 @@ namespace AMLyrics {
   }
 
   public void Dispose() {
+   if (appleCacheProvider != null) {
+    try {
+     appleCacheProvider.NativeCacheArrived -= OnAppleNativeCacheArrived;
+    } catch (Exception) {
+    }
+    if (ownsAppleCacheProvider) {
+     try {
+      appleCacheProvider.Dispose();
+     } catch (Exception) {
+     }
+    }
+   }
    for (int i = 0; i < sources.Count; i++) {
     try {
      sources[i].Dispose();

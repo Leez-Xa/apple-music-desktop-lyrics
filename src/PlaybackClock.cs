@@ -163,6 +163,36 @@ namespace AMLyrics {
    double error = reported - predictedPos;
    double absError = Math.Abs(error);
 
+   // Windows Apple Music SMTC publishes integer-floored RawPositionSeconds on a ~1.026s cadence.
+   // As long as predictedPos at TimelineUpdatedUtc falls inside [raw - 0.08, raw + 1.05],
+   // floor(predicted) still matches raw — do NOT slew backward into the integer-floor trough.
+   bool integerQuantizedRaw = timelineUtc != DateTime.MinValue &&
+    sample.RawPositionSeconds >= 0.0 &&
+    Math.Abs(sample.RawPositionSeconds - Math.Round(sample.RawPositionSeconds)) < 0.001 &&
+    Math.Abs(track.PositionSeconds - sample.RawPositionSeconds) > 0.0005;
+   if (integerQuantizedRaw) {
+    double ageAtRead = Math.Max(0.0, Math.Min(3.0, (utcNow - timelineUtc).TotalSeconds));
+    double predictedAtTimeline = predictedPos - ageAtRead * rate;
+    if (error < 0.0 &&
+        predictedAtTimeline >= sample.RawPositionSeconds - 0.08 &&
+        predictedAtTimeline <= sample.RawPositionSeconds + 1.05) {
+     driftStreak = 0;
+     driftSign = 0;
+     return predictedPos;
+    }
+    if (error > 0.0 && predictedAtTimeline < sample.RawPositionSeconds - 0.08) {
+     // Lower bound violated (e.g. +2s boundary tick): real audio is at least raw, snap forward cleanly.
+     if (absError >= HardReanchorErrorSeconds) {
+      lastSeekMono = monoNow;
+     }
+     driftStreak = 0;
+     driftSign = 0;
+     anchorPosition = ClampPosition(reported, duration);
+     anchorMono = monoNow;
+     return anchorPosition;
+    }
+   }
+
    if (absError >= HardReanchorErrorSeconds) {
     lastSeekMono = monoNow;
     driftStreak = 0;

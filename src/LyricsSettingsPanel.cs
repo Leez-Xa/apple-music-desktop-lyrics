@@ -1,11 +1,16 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Effects;
+using System.Windows.Media.Imaging;
+using System.Windows.Shapes;
 using DrawingColor = System.Drawing.Color;
 using Forms = System.Windows.Forms;
 
@@ -31,9 +36,36 @@ namespace AMLyrics {
    return preferAbove ? new[] { above, below } : new[] { below, above };
   }
  }
+
  public sealed class LyricsSettingsPanel : Border {
-  const string Fps60Label = "60 帧 (丝滑)";
-  const string Fps30Label = "30 帧 (省电)";
+  public const int PageCount = 5;
+  const double CardWidth = 668;
+  const double CardHeight = 508;
+  const double ShadowMargin = 20;
+  const string Fps120Label = "120 帧 (丝滑)";
+  const string Fps60Label = "60 帧 (省电)";
+
+  // Bevel visual tokens (DESIGN.md)
+  static readonly Brush PaperWhiteBrush = FreezeBrush(0xFF, 0xFF, 0xFF);
+  static readonly Brush CloudCardBrush = FreezeBrush(0xEB, 0xF0, 0xF8);
+  static readonly Brush CharcoalBrush = FreezeBrush(0x1F, 0x20, 0x25);
+  static readonly Brush CharcoalHoverBrush = FreezeBrush(0x2E, 0x30, 0x38);
+  static readonly Brush InkBrush = FreezeBrush(0x22, 0x23, 0x26);
+  static readonly Brush BodyGrayBrush = FreezeBrush(0x74, 0x76, 0x79);
+  static readonly Brush RecoveryGreenBrush = FreezeBrush(0x31, 0xCE, 0x01);
+  static readonly Brush MetricBlueBrush = FreezeBrush(0x41, 0x5E, 0xEE);
+  static readonly Brush SwitchOffTrackBrush = FreezeBrush(0xCF, 0xD7, 0xE4);
+  static readonly Brush SubtleBorderBrush = FreezeBrush(0xD8, 0xDF, 0xEC);
+  static readonly Brush SoftHoverBrush = FreezeBrush(0xE0, 0xE7, 0xF3);
+  static readonly Brush InactiveDotBrush = FreezeBrush(0xB4, 0xBC, 0xCA);
+
+  static readonly string[] NavTitles = new[] {
+   "布局与显示",
+   "主题与配色",
+   "动效与性能",
+   "歌词与语言",
+   "校时与状态"
+  };
 
   sealed class ColorField {
    internal string Label;
@@ -45,244 +77,311 @@ namespace AMLyrics {
    internal Color Color;
   }
 
+  sealed class PresetCardRef {
+   internal LyricsColorPreset Preset;
+   internal Border Card;
+   internal TextBlock Title;
+   internal Border ActiveDot;
+  }
+
   sealed class ColorDialogOwner : Forms.IWin32Window {
    public IntPtr Handle { get; private set; }
    internal ColorDialogOwner(IntPtr handle) { Handle = handle; }
   }
 
-  readonly Popup popup;
+  readonly Window settingsWindow;
   readonly Border surface;
-  readonly TabControl sectionTabs;
-  readonly StackPanel displayGroup;
-  readonly StackPanel lyricsGroup;
-  readonly StackPanel syncGroup;
+  readonly Button[] navButtons = new Button[PageCount];
+  readonly FrameworkElement[] pages = new FrameworkElement[PageCount];
+  readonly TabControl compatSectionTabs;
+  readonly ComboBox compatColorPresetCombo;
+  readonly ComboBox compatAnimationFpsCombo;
+
+  // Page 0: 布局与显示
+  readonly Button lineDoubleButton;
+  readonly Button lineSingleButton;
+  readonly Button orientHorizontalButton;
+  readonly Button orientVerticalButton;
   readonly Slider fontSizeSlider;
-  readonly Slider opacitySlider;
-  readonly CheckBox animateCheckBox;
-  readonly CheckBox strokeCheckBox;
-  readonly CheckBox shadowCheckBox;
-  readonly CheckBox wordFloatCheckBox;
-  readonly CheckBox wordGlowCheckBox;
+  readonly TextBlock fontSizeValueText;
   readonly ComboBox fontFamilyCombo;
   readonly ComboBox fontWeightCombo;
-  readonly ComboBox colorPresetCombo;
-  readonly ComboBox animationFpsCombo;
+  readonly Slider opacitySlider;
+  readonly TextBlock opacityValueText;
+  readonly CheckBox adaptiveWidthSwitch;
+  readonly CheckBox autoFadeSwitch;
+  readonly CheckBox duetAlignmentSwitch;
+  readonly CheckBox backgroundVocalsSwitch;
+
+  // Page 1: 主题与配色
+  readonly List<PresetCardRef> presetCards = new List<PresetCardRef>();
+  readonly TextBlock activePresetBadgeText;
   readonly ColorField highlightStartColor;
   readonly ColorField highlightEndColor;
   readonly ColorField foregroundColor;
   readonly ColorField strokeColor;
+  readonly CheckBox strokeCheckBox;
+
+  // Page 2: 动效与性能
+  readonly Button fps120Button;
+  readonly Button fps60Button;
+  readonly CheckBox wordFloatCheckBox;
+  readonly CheckBox wordGlowCheckBox;
+  readonly CheckBox shadowCheckBox;
+  readonly CheckBox animateCheckBox;
+
+  // Page 3: 歌词与语言
+  readonly Ellipse nativeCacheDot;
+  readonly TextBlock nativeCacheBadgeText;
   readonly TextBlock sourceText;
   readonly TextBlock detailText;
-  readonly Button retryButton;
   readonly Button switchVersionButton;
+  readonly Button retryButton;
   readonly Button importButton;
+  readonly CheckBox translationCheckBox;
+  readonly CheckBox romanizationCheckBox;
+  readonly TextBlock languageAvailabilityText;
+
+  // Page 4: 校时与状态
   readonly TextBlock timingStatusText;
   readonly Button earlierLargeButton;
   readonly Button earlierSmallButton;
   readonly Button laterSmallButton;
   readonly Button laterLargeButton;
   readonly Button resetTimingButton;
-  readonly CheckBox translationCheckBox;
-  readonly CheckBox romanizationCheckBox;
-  readonly TextBlock languageAvailabilityText;
+  readonly TextBlock statusSummaryText;
+
   readonly Action retry;
   readonly Action import;
   readonly Action<double> adjustTiming;
   readonly Action resetTiming;
   readonly Action switchVersion;
+
+  LyricsLineCountMode currentLineCountMode = LyricsLineCountMode.Double;
+  LyricsOrientation currentOrientation = LyricsOrientation.Horizontal;
+  double currentVerticalHeight = LyricsDisplaySettings.DefaultVerticalHeight;
+  int currentAnimationFps = 120;
+  int activePageIndex;
   bool applyingAppearance;
   bool syncingColorPreset;
-  internal const double PopupGapDip = 8;
   bool colorDialogOpen;
-
+  bool disposingWindow;
+  bool syncingVisibility;
+  double savedWindowLeft = double.NaN;
+  double savedWindowTop = double.NaN;
   int[] customColors = new int[0];
 
+  internal const double PopupGapDip = 8;
   internal Func<Forms.IWin32Window, DrawingColor, DrawingColor?> ColorDialogPicker { get; set; }
   internal Func<Forms.IWin32Window, DrawingColor, int[], Tuple<DrawingColor?, int[]>> CustomColorDialogPicker { get; set; }
   internal int[] CustomColors { get { return LyricsDisplaySettings.NormalizeCustomColors(customColors); } }
 
-  public LyricsSettingsPanel(Action retry, Action import, Action<double> adjustTiming, Action resetTiming, Action switchVersion = null) {
-   this.retry = retry; this.import = import; this.adjustTiming = adjustTiming; this.resetTiming = resetTiming; this.switchVersion = switchVersion;
-   Background = Brushes.Transparent;
-   BorderThickness = new Thickness(0); Padding = new Thickness(0);
-   Width = 476; MinWidth = 476; MaxWidth = 476; Height = Double.NaN; MinHeight = 0; MaxHeight = Double.PositiveInfinity;
-   HorizontalAlignment = HorizontalAlignment.Right; VerticalAlignment = VerticalAlignment.Top;
-   Focusable = true;
-   AutomationProperties.SetName(this, "歌词设置面板");
-
-   surface = new Border {
-    Width = 476, Height = Double.NaN, Background = Brushes.White,
-    BorderBrush = new SolidColorBrush(Color.FromRgb(190, 193, 202)), BorderThickness = new Thickness(1),
-    CornerRadius = new CornerRadius(10), Padding = new Thickness(14), SnapsToDevicePixels = true
-   };
-   popup = new Popup {
-    Child = surface, PlacementTarget = this, Placement = PlacementMode.Custom, CustomPopupPlacementCallback = PlacePopup,
-    HorizontalOffset = 0, VerticalOffset = 0, StaysOpen = true, AllowsTransparency = true, Focusable = false
-   };
-   Grid host = new Grid { Width = Width, Height = 0, IsHitTestVisible = false };
-   host.Children.Add(popup);
-   Child = host;
-   IsVisibleChanged += (s, e) => { if (popup != null) popup.IsOpen = IsVisible; };
-   surface.SizeChanged += (s, e) => { if (popup != null && popup.IsOpen) RepositionPopup(); };
-
-   Grid root = new Grid();
-   root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-   root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-   surface.Child = root;
-
-   DockPanel header = new DockPanel { LastChildFill = true, Margin = new Thickness(0, 0, 0, 8) };
-   TextBlock title = new TextBlock {
-    Text = "歌词设置", FontSize = 16, FontWeight = FontWeights.SemiBold, Foreground = new SolidColorBrush(Color.FromRgb(28, 29, 34)),
-    VerticalAlignment = VerticalAlignment.Center
-   };
-   Button close = MakeButton("×", "关闭设置", delegate { RaiseEvent(DismissRequested); });
-   close.Width = 32; close.MinHeight = 28; close.Margin = new Thickness(0);
-   DockPanel.SetDock(close, Dock.Right); header.Children.Add(close); header.Children.Add(title);
-   Grid.SetRow(header, 0); root.Children.Add(header);
-
-   sectionTabs = new TabControl {
-    Background = Brushes.White, BorderBrush = new SolidColorBrush(Color.FromRgb(214, 216, 224)),
-    BorderThickness = new Thickness(1), ItemContainerStyle = CreateTabItemStyle()
-   };
-   AutomationProperties.SetName(sectionTabs, "歌词设置分组");
-   sectionTabs.SelectionChanged += (s, e) => {
-    if (e.Source == sectionTabs && popup != null && popup.IsOpen) RepositionPopup();
-   };
-   Grid.SetRow(sectionTabs, 1); root.Children.Add(sectionTabs);
-
-   displayGroup = new StackPanel { Margin = new Thickness(8, 4, 8, 6) };
-   AddSectionHeading(displayGroup, "字号与排版", new Thickness(0, 2, 0, 4));
-   fontSizeSlider = AddFontSizeRow(displayGroup);
-
-   Grid fontRow = new Grid { Margin = new Thickness(0, 2, 0, 4) };
-   fontRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-   fontRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
-   fontRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-   fontFamilyCombo = CreateInlineComboBox(fontRow, 0, "字体样式", new[] { "Segoe UI", "Microsoft YaHei UI", "微软雅黑", "等线" }, "歌词字体样式", 56);
-   fontWeightCombo = CreateInlineComboBox(fontRow, 2, "字体粗细", new[] { "常规", "半粗", "粗体" }, "歌词字体粗细", 56);
-   displayGroup.Children.Add(fontRow);
-
-   opacitySlider = AddSlider(displayGroup, "背景透明度", 0, 1, 0, "歌词背景透明度");
-   opacitySlider.SmallChange = 0.05; opacitySlider.LargeChange = 0.1;
-
-   AddSectionHeading(displayGroup, "配色与渐变", new Thickness(0, 8, 0, 4));
-   colorPresetCombo = AddComboBox(displayGroup, "配色方案", LyricsColorPresets.PresetNames, "歌词配色方案", 70, false);
-   colorPresetCombo.SelectionChanged += (s, e) => OnColorPresetChanged();
-
-   Grid colorGrid = new Grid { Margin = new Thickness(0, 2, 0, 4) };
-   colorGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-   colorGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
-   colorGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-   colorGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-   colorGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
-   highlightStartColor = CreateColorFieldCell(colorGrid, 0, 0, "已唱主色", "#FF2A85", "已唱主色（HEX）", null);
-   highlightEndColor = CreateColorFieldCell(colorGrid, 0, 2, "已唱渐变", "#00F0FF", "已唱渐变（HEX）", null);
-   foregroundColor = CreateColorFieldCell(colorGrid, 1, 0, "未唱颜色", "#F4F8FF", "歌词字体颜色（HEX）", null);
-   strokeCheckBox = CreateBareCheckBox("文字描边", true, "使用文字描边提升可读性");
-   strokeCheckBox.Margin = new Thickness(0, 0, 6, 3);
-   strokeCheckBox.Checked += (s, e) => { UpdateStrokeFieldState(); RaiseAppearanceChanged(); };
-   strokeCheckBox.Unchecked += (s, e) => { UpdateStrokeFieldState(); RaiseAppearanceChanged(); };
-   strokeColor = CreateColorFieldCell(colorGrid, 1, 2, "描边颜色", "#140B24", "歌词描边颜色（HEX）", strokeCheckBox);
-   displayGroup.Children.Add(colorGrid);
-   UpdateStrokeFieldState();
-
-   Grid effectHeader = new Grid { Margin = new Thickness(0, 8, 0, 4) };
-   effectHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-   effectHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-   TextBlock effectHeading = CreateSectionHeadingText("逐字动效与渲染");
-   effectHeading.VerticalAlignment = VerticalAlignment.Center;
-   effectHeader.Children.Add(effectHeading);
-   StackPanel fpsPanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-   fpsPanel.Children.Add(new TextBlock {
-    Text = "动效帧率", Foreground = new SolidColorBrush(Color.FromRgb(31, 32, 38)),
-    VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0), FontSize = 12
-   });
-   animationFpsCombo = new ComboBox {
-    ItemsSource = new[] { Fps60Label, Fps30Label }, SelectedIndex = 0, MinHeight = 26, MinWidth = 112,
-    Style = CreateComboBoxStyle(), ItemContainerStyle = CreateComboBoxItemStyle()
-   };
-   AutomationProperties.SetName(animationFpsCombo, "动效帧率");
-   animationFpsCombo.SelectionChanged += (s, e) => RaiseAppearanceChanged();
-   fpsPanel.Children.Add(animationFpsCombo);
-   Grid.SetColumn(fpsPanel, 1);
-   effectHeader.Children.Add(fpsPanel);
-   displayGroup.Children.Add(effectHeader);
-
-   Grid effectGrid = new Grid { Margin = new Thickness(0, 0, 0, 2) };
-   effectGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-   effectGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
-   effectGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-   effectGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-   effectGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-   shadowCheckBox = AddGridCheckBox(effectGrid, 0, 0, "文字阴影", true, "使用轻阴影提升可读性");
-   animateCheckBox = AddGridCheckBox(effectGrid, 0, 2, "长句平滑横向展示", true, "超长歌词允许横向展示");
-   wordFloatCheckBox = AddGridCheckBox(effectGrid, 1, 0, "逐字微上浮", false, "当前正在唱的字词微幅上浮");
-   wordGlowCheckBox = AddGridCheckBox(effectGrid, 1, 2, "已唱霓虹辉光", false, "为已唱区域叠加柔和辉光");
-   displayGroup.Children.Add(effectGrid);
-
-   lyricsGroup = AddGroup("歌词");
-   sourceText = new TextBlock { Foreground = new SolidColorBrush(Color.FromRgb(31, 32, 38)), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 4) };
-   detailText = new TextBlock { Foreground = new SolidColorBrush(Color.FromRgb(88, 91, 101)), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 8) };
-   AutomationProperties.SetName(sourceText, "歌词来源"); AutomationProperties.SetName(detailText, "歌词状态详情");
-   lyricsGroup.Children.Add(sourceText); lyricsGroup.Children.Add(detailText);
-   StackPanel lyricsButtons = new StackPanel { Orientation = Orientation.Horizontal };
-   retryButton = MakeButton("重试", "重新获取歌词", delegate { if (retry != null) retry(); });
-   switchVersionButton = MakeButton("换一版歌词", "在当前歌曲的不同词源最佳版本间切换", delegate { if (this.switchVersion != null) this.switchVersion(); });
-   importButton = MakeButton("本地备用", "导入本地歌词（*.lrc;*.yrc;*.qrc;*.ttml;*.txt）", delegate { if (import != null) import(); });
-   lyricsButtons.Children.Add(retryButton); lyricsButtons.Children.Add(switchVersionButton); lyricsButtons.Children.Add(importButton); lyricsGroup.Children.Add(lyricsButtons);
-   translationCheckBox = AddCheckBox(lyricsGroup, "显示翻译", false, "显示歌词翻译");
-   romanizationCheckBox = AddCheckBox(lyricsGroup, "显示音译", false, "显示歌词音译");
-   languageAvailabilityText = new TextBlock {
-    Foreground = new SolidColorBrush(Color.FromRgb(88, 91, 101)),
-    TextWrapping = TextWrapping.Wrap,
-    Margin = new Thickness(0, 4, 0, 6),
-    Text = "翻译/音译：随 Apple Music 原生歌词或双语 LRC 自动识别"
-   };
-   AutomationProperties.SetName(languageAvailabilityText, "翻译与音译状态");
-   lyricsGroup.Children.Add(languageAvailabilityText);
-
-   syncGroup = AddGroup("同步");
-   timingStatusText = new TextBlock {
-    Text = "当前歌曲校时：默认（0.0 秒）",
-    Foreground = new SolidColorBrush(Color.FromRgb(88, 91, 101)),
-    TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 8)
-   };
-   AutomationProperties.SetName(timingStatusText, "当前歌曲校时状态");
-   syncGroup.Children.Add(timingStatusText);
-   StackPanel earlierRow = new StackPanel { Orientation = Orientation.Horizontal };
-   earlierLargeButton = MakeButton("提前 0.5 秒", "当前歌曲歌词提前 0.5 秒", delegate { if (adjustTiming != null) adjustTiming(0.5); });
-   earlierSmallButton = MakeButton("提前 0.1 秒", "当前歌曲歌词提前 0.1 秒", delegate { if (adjustTiming != null) adjustTiming(0.1); });
-   earlierRow.Children.Add(earlierSmallButton); earlierRow.Children.Add(earlierLargeButton);
-   StackPanel laterRow = new StackPanel { Orientation = Orientation.Horizontal };
-   laterSmallButton = MakeButton("延后 0.1 秒", "当前歌曲歌词延后 0.1 秒", delegate { if (adjustTiming != null) adjustTiming(-0.1); });
-   laterLargeButton = MakeButton("延后 0.5 秒", "当前歌曲歌词延后 0.5 秒", delegate { if (adjustTiming != null) adjustTiming(-0.5); });
-   laterRow.Children.Add(laterSmallButton); laterRow.Children.Add(laterLargeButton);
-   StackPanel resetRow = new StackPanel { Orientation = Orientation.Horizontal };
-   resetTimingButton = MakeButton("恢复默认", "恢复当前歌曲默认校时", delegate { if (resetTiming != null) resetTiming(); });
-   resetRow.Children.Add(resetTimingButton);
-   TextBlock syncHint = new TextBlock {
-    Text = "按当前歌曲与词源分别保存（范围 ±15 秒，自动保存）",
-    Foreground = new SolidColorBrush(Color.FromRgb(88, 91, 101)),
-    FontSize = 11.5, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0)
-   };
-   syncGroup.Children.Add(earlierRow); syncGroup.Children.Add(laterRow); syncGroup.Children.Add(resetRow); syncGroup.Children.Add(syncHint);
-   sectionTabs.Items.Add(new TabItem { Header = "显示", Content = displayGroup, ToolTip = "显示设置" });
-   sectionTabs.Items.Add(new TabItem { Header = "歌词", Content = lyricsGroup, ToolTip = "歌词来源和状态" });
-   sectionTabs.Items.Add(new TabItem { Header = "同步", Content = syncGroup, ToolTip = "歌词同步设置" });
-   AutomationProperties.SetName((TabItem)sectionTabs.Items[0], "显示设置页");
-   AutomationProperties.SetName((TabItem)sectionTabs.Items[1], "歌词设置页");
-   AutomationProperties.SetName((TabItem)sectionTabs.Items[2], "同步设置页");
-
-   PreviewKeyDown += (s, e) => {
-    if (e.Key == System.Windows.Input.Key.Escape) {
-     RaiseEvent(DismissRequested); e.Handled = true;
-    }
-   };
-  }
-
   public event EventHandler DismissRequested;
   public event EventHandler AppearanceChanged;
+  public event EventHandler DisplayChanged;
+  public event EventHandler SettingsLocationChanged;
+
+  public LyricsSettingsPanel(Action retry, Action import, Action<double> adjustTiming, Action resetTiming, Action switchVersion = null) {
+   this.retry = retry;
+   this.import = import;
+   this.adjustTiming = adjustTiming;
+   this.resetTiming = resetTiming;
+   this.switchVersion = switchVersion;
+
+   Background = Brushes.Transparent;
+   BorderThickness = new Thickness(0);
+   Padding = new Thickness(0);
+   Width = 0;
+   Height = double.NaN;
+   IsHitTestVisible = false;
+   Focusable = false;
+   AutomationProperties.SetName(this, "桌面歌词设置");
+
+   // Hidden compatibility controls for legacy smoke/test callers
+   compatSectionTabs = new TabControl();
+   for (int i = 0; i < PageCount; i++) {
+    compatSectionTabs.Items.Add(new TabItem { Header = NavTitles[i] });
+   }
+   compatSectionTabs.SelectedIndex = 0;
+   compatSectionTabs.SelectionChanged += (s, e) => {
+    if (e.Source == compatSectionTabs && compatSectionTabs.SelectedIndex >= 0 && compatSectionTabs.SelectedIndex < PageCount) {
+     SelectPage(compatSectionTabs.SelectedIndex);
+    }
+   };
+
+   compatColorPresetCombo = new ComboBox { ItemsSource = LyricsColorPresets.PresetNames, SelectedIndex = 0 };
+   compatColorPresetCombo.SelectionChanged += (s, e) => OnCompatColorPresetChanged();
+
+   compatAnimationFpsCombo = new ComboBox { ItemsSource = new[] { Fps120Label, Fps60Label }, SelectedIndex = 0 };
+   compatAnimationFpsCombo.SelectionChanged += (s, e) => {
+    if (applyingAppearance) return;
+    int fps = string.Equals(compatAnimationFpsCombo.SelectedItem as string, Fps60Label, StringComparison.Ordinal) ? 60 : 120;
+    SetAnimationFps(fps, true);
+   };
+
+   // Outer Paper White Bevel surface
+   surface = new Border {
+    Width = CardWidth,
+    Height = CardHeight,
+    Background = PaperWhiteBrush,
+    CornerRadius = new CornerRadius(24),
+    BorderThickness = new Thickness(0),
+    SnapsToDevicePixels = true,
+    UseLayoutRounding = true,
+    Effect = new DropShadowEffect {
+     Color = Colors.Black,
+     Opacity = 0.15,
+     BlurRadius = 20,
+     ShadowDepth = 2,
+     Direction = 270
+    }
+   };
+   System.Windows.Documents.TextElement.SetFontFamily(surface, new FontFamily("Segoe UI, Microsoft YaHei UI, Microsoft YaHei"));
+   AutomationProperties.SetName(surface, "桌面歌词设置窗口");
+
+   Grid shell = new Grid();
+   shell.RowDefinitions.Add(new RowDefinition { Height = new GridLength(60) });
+   shell.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+   surface.Child = shell;
+
+   // Header bar (draggable)
+   Border headerBar = BuildHeaderBar();
+   Grid.SetRow(headerBar, 0);
+   shell.Children.Add(headerBar);
+
+   // Main split body: Left sidebar + Right content page host
+   Grid body = new Grid { Margin = new Thickness(16, 4, 20, 20) };
+   body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(156) });
+   body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
+   body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+   StackPanel sidebar = new StackPanel { Orientation = Orientation.Vertical };
+   for (int i = 0; i < PageCount; i++) {
+    int captured = i;
+    Button nav = CreateSidebarNavButton(NavTitles[i], captured);
+    navButtons[i] = nav;
+    sidebar.Children.Add(nav);
+   }
+   Grid.SetColumn(sidebar, 0);
+   body.Children.Add(sidebar);
+
+   Grid contentHost = new Grid();
+   Grid.SetColumn(contentHost, 2);
+   body.Children.Add(contentHost);
+
+   // Build 5 pages
+   pages[0] = BuildLayoutAndDisplayPage(
+    out lineDoubleButton, out lineSingleButton,
+    out orientHorizontalButton, out orientVerticalButton,
+    out fontSizeSlider, out fontSizeValueText,
+    out fontFamilyCombo, out fontWeightCombo,
+    out opacitySlider, out opacityValueText,
+    out adaptiveWidthSwitch, out autoFadeSwitch,
+    out duetAlignmentSwitch, out backgroundVocalsSwitch);
+
+   pages[1] = BuildThemeAndColorsPage(
+    out activePresetBadgeText,
+    out highlightStartColor, out highlightEndColor,
+    out foregroundColor, out strokeColor, out strokeCheckBox);
+
+   pages[2] = BuildMotionAndPerformancePage(
+    out fps120Button, out fps60Button,
+    out wordFloatCheckBox, out wordGlowCheckBox,
+    out shadowCheckBox, out animateCheckBox);
+
+   pages[3] = BuildLyricsAndLanguagePage(
+    out nativeCacheDot, out nativeCacheBadgeText,
+    out sourceText, out detailText,
+    out switchVersionButton, out retryButton, out importButton,
+    out translationCheckBox, out romanizationCheckBox, out languageAvailabilityText);
+
+   pages[4] = BuildTimingAndStatusPage(
+    out timingStatusText,
+    out earlierLargeButton, out earlierSmallButton,
+    out laterSmallButton, out laterLargeButton,
+    out resetTimingButton, out statusSummaryText);
+
+   for (int i = 0; i < PageCount; i++) {
+    pages[i].Visibility = i == 0 ? Visibility.Visible : Visibility.Collapsed;
+    contentHost.Children.Add(pages[i]);
+   }
+
+   Grid.SetRow(body, 1);
+   shell.Children.Add(body);
+
+   // Independent borderless rounded WPF Window
+   Grid windowRoot = new Grid {
+    Background = Brushes.Transparent,
+    Margin = new Thickness(ShadowMargin)
+   };
+   windowRoot.Children.Add(surface);
+
+   settingsWindow = new Window {
+    Title = "桌面歌词设置",
+    WindowStyle = WindowStyle.None,
+    AllowsTransparency = true,
+    Background = Brushes.Transparent,
+    ShowInTaskbar = false,
+    Topmost = true,
+    ResizeMode = ResizeMode.NoResize,
+    Width = CardWidth + ShadowMargin * 2,
+    Height = CardHeight + ShadowMargin * 2,
+    WindowStartupLocation = WindowStartupLocation.Manual,
+    UseLayoutRounding = true,
+    SnapsToDevicePixels = true,
+    Content = windowRoot
+   };
+   AutomationProperties.SetName(settingsWindow, "桌面歌词设置");
+
+   settingsWindow.PreviewKeyDown += (s, e) => {
+    if (e.Key == Key.Escape) {
+     RaiseEvent(DismissRequested);
+     e.Handled = true;
+    }
+   };
+   settingsWindow.Closing += (s, e) => {
+    if (!disposingWindow) {
+     e.Cancel = true;
+     HideSettings();
+     RaiseEvent(DismissRequested);
+    }
+   };
+   settingsWindow.LocationChanged += (s, e) => {
+    if (settingsWindow.IsVisible && IsFinite(settingsWindow.Left) && IsFinite(settingsWindow.Top)) {
+     savedWindowLeft = settingsWindow.Left;
+     savedWindowTop = settingsWindow.Top;
+     RaiseEvent(SettingsLocationChanged);
+    }
+   };
+
+   IsVisibleChanged += (s, e) => {
+    if (syncingVisibility) return;
+    if (IsVisible) ShowSettingsInternal(null);
+    else HideSettingsInternal();
+   };
+
+   UpdateStrokeFieldState();
+   UpdateSegmentedVisuals();
+   UpdateSidebarVisuals();
+   SyncColorPresetSelection();
+  }
+
+  public bool IsOpen { get { return settingsWindow != null && settingsWindow.IsVisible; } }
+  public Rect WindowBounds {
+   get {
+    double left = settingsWindow.IsVisible && IsFinite(settingsWindow.Left) ? settingsWindow.Left : savedWindowLeft;
+    double top = settingsWindow.IsVisible && IsFinite(settingsWindow.Top) ? settingsWindow.Top : savedWindowTop;
+    return new Rect(
+     IsFinite(left) ? left : 0,
+     IsFinite(top) ? top : 0,
+     settingsWindow.ActualWidth > 0 ? settingsWindow.ActualWidth : settingsWindow.Width,
+     settingsWindow.ActualHeight > 0 ? settingsWindow.ActualHeight : settingsWindow.Height);
+   }
+  }
+  public double SettingsWindowLeft { get { return savedWindowLeft; } }
+  public double SettingsWindowTop { get { return savedWindowTop; } }
+  public int ActivePageIndex { get { return activePageIndex; } }
+
   public bool CanImport { get { return importButton.IsEnabled; } }
   public string TimingStatusText { get { return timingStatusText.Text; } }
   public string DetailText { get { return detailText.Text; } }
@@ -291,69 +390,140 @@ namespace AMLyrics {
   public string LanguageStatusText { get { return languageAvailabilityText.Text; } }
   public TextBox ForegroundColorBox { get { return foregroundColor.Box; } }
   public TextBox StrokeColorBox { get { return strokeColor.Box; } }
-  internal ComboBox ColorPresetCombo { get { return colorPresetCombo; } }
+
+  internal ComboBox ColorPresetCombo { get { return compatColorPresetCombo; } }
   internal TextBox HighlightStartColorBox { get { return highlightStartColor.Box; } }
   internal TextBox HighlightEndColorBox { get { return highlightEndColor.Box; } }
   internal CheckBox StrokeCheckBox { get { return strokeCheckBox; } }
   internal Button StrokeColorPickerButton { get { return strokeColor.PickerButton; } }
   internal CheckBox WordFloatCheckBox { get { return wordFloatCheckBox; } }
   internal CheckBox WordGlowCheckBox { get { return wordGlowCheckBox; } }
-  internal ComboBox AnimationFpsCombo { get { return animationFpsCombo; } }
+  internal ComboBox AnimationFpsCombo { get { return compatAnimationFpsCombo; } }
   internal Border PopupSurface { get { return surface; } }
-  internal UIElement AnchorTarget {
-   get { return popup.PlacementTarget; }
-   set { popup.PlacementTarget = value ?? this; }
-  }
+  internal Window SettingsWindow { get { return settingsWindow; } }
+  internal UIElement AnchorTarget { get; set; }
   internal FrameworkElement ToolbarSurface { get; set; }
-  internal void RepositionPopup() {
-   if (popup == null || !popup.IsOpen) return;
-   double offset = popup.HorizontalOffset;
-   popup.HorizontalOffset = offset + 0.1;
-   popup.HorizontalOffset = offset;
-  }
-  CustomPopupPlacement[] PlacePopup(Size popupSize, Size targetSize, Point offset) {
-   var targetVisual = popup.PlacementTarget as Visual ?? this;
-   DpiScale dpi = VisualTreeHelper.GetDpi(targetVisual);
-   double scaleY = dpi.DpiScaleY > 0 ? dpi.DpiScaleY : 1;
-   double gapPixels = Math.Round(LyricsSettingsPopupPlacement.PopupGapDip * scaleY);
-   bool preferAbove = false;
-   double belowClearancePx = 0;
-   double aboveClearancePx = 0;
-   if (PresentationSource.FromVisual(targetVisual) != null) {
-    Point originPx = targetVisual.PointToScreen(new Point(0, 0));
-    double targetTopPx = originPx.Y;
-    double targetBottomPx = originPx.Y + targetSize.Height;
-    if (ToolbarSurface != null && ToolbarSurface.IsVisible && PresentationSource.FromVisual(ToolbarSurface) != null && ToolbarSurface.ActualHeight > 0) {
-     double toolbarTopPx = ToolbarSurface.PointToScreen(new Point(0, 0)).Y;
-     double toolbarBottomPx = toolbarTopPx + ToolbarSurface.ActualHeight * scaleY;
-     if (toolbarTopPx >= targetBottomPx - 2) belowClearancePx = Math.Max(0, toolbarBottomPx - targetBottomPx);
-     else if (toolbarBottomPx <= targetTopPx + 2) aboveClearancePx = Math.Max(0, targetTopPx - toolbarTopPx);
-    }
-    double targetTopDip = targetTopPx / scaleY;
-    double targetBottomDip = targetBottomPx / scaleY;
-    double popupHeightDip = popupSize.Height / scaleY;
-    var screen = Forms.Screen.FromPoint(new System.Drawing.Point((int)Math.Round(originPx.X + targetSize.Width / 2), (int)Math.Round(originPx.Y + targetSize.Height / 2)));
-    var working = screen != null ? screen.WorkingArea : System.Drawing.Rectangle.Empty;
-    double workTopDip = working.IsEmpty ? SystemParameters.WorkArea.Top : working.Top / scaleY;
-    double workBottomDip = working.IsEmpty ? SystemParameters.WorkArea.Bottom : working.Bottom / scaleY;
-    preferAbove = LyricsSettingsPopupPlacement.ShouldPlaceAbove(targetTopDip, targetBottomDip, popupHeightDip, LyricsSettingsPopupPlacement.PopupGapDip, workTopDip, workBottomDip, belowClearancePx / scaleY, aboveClearancePx / scaleY);
-   }
-   return LyricsSettingsPopupPlacement.ComputePlacements(popupSize, targetSize, gapPixels, preferAbove, belowClearancePx, aboveClearancePx);
-  }
-  internal TabControl SectionTabs { get { return sectionTabs; } }
+  internal TabControl SectionTabs { get { return compatSectionTabs; } }
   internal Button SwitchVersionButton { get { return switchVersionButton; } }
   internal Button EarlierLargeButton { get { return earlierLargeButton; } }
   internal Button EarlierSmallButton { get { return earlierSmallButton; } }
   internal Button LaterSmallButton { get { return laterSmallButton; } }
   internal Button LaterLargeButton { get { return laterLargeButton; } }
   internal Button ResetTimingButton { get { return resetTimingButton; } }
+  internal CheckBox AdaptiveWidthSwitch { get { return adaptiveWidthSwitch; } }
+  internal CheckBox AutoFadeSwitch { get { return autoFadeSwitch; } }
+  internal CheckBox DuetAlignmentSwitch { get { return duetAlignmentSwitch; } }
+  internal CheckBox BackgroundVocalsSwitch { get { return backgroundVocalsSwitch; } }
+
+  public void ShowSettings(Window owner = null) {
+   syncingVisibility = true;
+   try {
+    Visibility = Visibility.Visible;
+   } finally {
+    syncingVisibility = false;
+   }
+   ShowSettingsInternal(owner);
+  }
+
+  public void HideSettings() {
+   syncingVisibility = true;
+   try {
+    Visibility = Visibility.Collapsed;
+   } finally {
+    syncingVisibility = false;
+   }
+   HideSettingsInternal();
+  }
+
+  public void Show() { ShowSettings(null); }
+  public void Hide() { HideSettings(); }
+
+  public void SetWindowPosition(double left, double top) {
+   savedWindowLeft = IsFinite(left) ? left : double.NaN;
+   savedWindowTop = IsFinite(top) ? top : double.NaN;
+   if (settingsWindow != null && IsFinite(savedWindowLeft) && IsFinite(savedWindowTop)) {
+    PositionWindowWithinWorkArea(savedWindowLeft, savedWindowTop);
+   }
+  }
+
+  public void DisposeWindow() {
+   disposingWindow = true;
+   try {
+    if (settingsWindow != null) settingsWindow.Close();
+   } catch { }
+  }
+
+  internal void RepositionPopup() {
+   // No-op: independent draggable settings window is no longer coupled to lyric overlay bounds.
+  }
+
+  public void SelectPage(int pageIndex) {
+   if (pageIndex < 0 || pageIndex >= PageCount) return;
+   activePageIndex = pageIndex;
+   for (int i = 0; i < PageCount; i++) {
+    pages[i].Visibility = i == activePageIndex ? Visibility.Visible : Visibility.Collapsed;
+   }
+   if (compatSectionTabs.SelectedIndex != activePageIndex) {
+    compatSectionTabs.SelectedIndex = activePageIndex;
+   }
+   UpdateSidebarVisuals();
+  }
+
+  public FrameworkElement GetRenderableSurface(int pageIndex = -1) {
+   if (pageIndex >= 0 && pageIndex < PageCount) {
+    SelectPage(pageIndex);
+   }
+   surface.Measure(new Size(CardWidth, CardHeight));
+   surface.Arrange(new Rect(0, 0, CardWidth, CardHeight));
+   surface.UpdateLayout();
+   return surface;
+  }
+
+  public void RenderPageToPng(int pageIndex, string outputPath) {
+   if (string.IsNullOrWhiteSpace(outputPath)) throw new ArgumentNullException("outputPath");
+   SelectPage(pageIndex);
+   var container = new Border {
+    Background = Brushes.Transparent,
+    Padding = new Thickness(ShadowMargin),
+    Width = CardWidth + ShadowMargin * 2,
+    Height = CardHeight + ShadowMargin * 2
+   };
+   var originalParent = VisualTreeHelper.GetParent(surface) as Panel;
+   if (originalParent != null) originalParent.Children.Remove(surface);
+   try {
+    container.Child = surface;
+    container.Measure(new Size(container.Width, container.Height));
+    container.Arrange(new Rect(0, 0, container.Width, container.Height));
+    container.UpdateLayout();
+    var bmp = new RenderTargetBitmap((int)Math.Ceiling(container.Width), (int)Math.Ceiling(container.Height), 96, 96, PixelFormats.Pbgra32);
+    bmp.Render(container);
+    string dir = System.IO.Path.GetDirectoryName(outputPath);
+    if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+    var encoder = new PngBitmapEncoder();
+    encoder.Frames.Add(BitmapFrame.Create(bmp));
+    using (var stream = File.Create(outputPath)) {
+     encoder.Save(stream);
+    }
+   } finally {
+    container.Child = null;
+    if (originalParent != null) originalParent.Children.Add(surface);
+   }
+  }
+
+  public void FocusFirstControl() {
+   if (settingsWindow != null && settingsWindow.IsVisible) {
+    try { settingsWindow.Activate(); } catch { }
+   }
+   if (activePageIndex == 0 && fontSizeSlider != null) fontSizeSlider.Focus();
+   else if (navButtons[activePageIndex] != null) navButtons[activePageIndex].Focus();
+  }
 
   public LyricsDisplaySettings ReadAppearance() {
    LyricsDisplaySettings result = new LyricsDisplaySettings {
     FontSize = fontSizeSlider.Value,
     FontFamilyName = fontFamilyCombo.SelectedItem as string,
     FontWeightName = fontWeightCombo.SelectedItem as string,
-    ColorPresetName = colorPresetCombo.SelectedItem as string,
+    ColorPresetName = LyricsColorPresets.MatchPresetName(highlightStartColor.Hex, highlightEndColor.Hex, foregroundColor.Hex, strokeColor.Hex),
     HighlightStartHex = highlightStartColor.Hex,
     HighlightEndHex = highlightEndColor.Hex,
     ForegroundHex = foregroundColor.Hex,
@@ -364,30 +534,51 @@ namespace AMLyrics {
     AnimateLongLines = animateCheckBox.IsChecked == true,
     WordFloatEnabled = wordFloatCheckBox.IsChecked == true,
     WordGlowEnabled = wordGlowCheckBox.IsChecked == true,
-    AnimationFps = string.Equals(animationFpsCombo.SelectedItem as string, Fps30Label, StringComparison.Ordinal) ? 30 : 60,
+    AnimationFps = currentAnimationFps == 60 ? 60 : 120,
     ShowTranslation = translationCheckBox.IsChecked == true,
     ShowRomanization = romanizationCheckBox.IsChecked == true,
+    LineCountMode = currentLineCountMode,
+    Orientation = currentOrientation,
+    AdaptiveWidthEnabled = adaptiveWidthSwitch.IsChecked == true,
+    AutoFadeOnPauseEnabled = autoFadeSwitch.IsChecked == true,
+    DuetAlignmentEnabled = duetAlignmentSwitch.IsChecked == true,
+    BackgroundVocalsEnabled = backgroundVocalsSwitch.IsChecked == true,
+    VerticalHeight = currentVerticalHeight,
     CustomColors = LyricsDisplaySettings.NormalizeCustomColors(customColors)
    };
-   result.Normalize(); return result;
+   result.Normalize();
+   return result;
   }
 
-  public void Apply(LyricsDisplaySettings settings, string source, string detail, string timingSummary, bool canRetry, bool canImport, bool canAdjustTiming, string languageStatus = null, bool canSwitchVersion = false, string switchVersionLabel = null) {
-   settings = settings == null ? new LyricsDisplaySettings() : settings.Clone(); settings.Normalize();
-   if (!colorDialogOpen && !IsKeyboardFocusWithin && !surface.IsKeyboardFocusWithin) ApplyAppearance(settings);
+  public void SetDisplaySettings(LyricsDisplaySettings settings) {
+   ApplyAppearance(settings);
+  }
+
+  public void SetLyricState(string source, string detail, bool canRetry, bool canImport, string languageStatus = null, bool isNativeAppleCache = false) {
+   bool nativeActive = isNativeAppleCache || (!string.IsNullOrWhiteSpace(source) &&
+    (source.IndexOf("原生缓存", StringComparison.OrdinalIgnoreCase) >= 0 ||
+     source.IndexOf("Apple Music 原生", StringComparison.OrdinalIgnoreCase) >= 0));
+   nativeCacheDot.Fill = nativeActive ? RecoveryGreenBrush : InactiveDotBrush;
+   string badge = nativeActive ? "Apple 原生缓存已激活" : "在线多源 / 本地歌词";
+   if (nativeCacheBadgeText.Text != badge) nativeCacheBadgeText.Text = badge;
+
    string nextSource = string.IsNullOrWhiteSpace(source) ? "歌词来源：未选择" : "歌词来源：" + source;
    string nextDetail = string.IsNullOrWhiteSpace(detail) ? "状态：暂无详细信息" : detail;
-   string nextTiming = string.IsNullOrWhiteSpace(timingSummary) ? "当前歌曲校时：默认（0.0 秒）" : "当前歌曲校时：" + timingSummary;
-   string nextLanguage = string.IsNullOrWhiteSpace(languageStatus) ? "翻译/音译：随 Apple Music 原生歌词或双语 LRC 自动识别" : languageStatus;
-   string nextSwitchLabel = string.IsNullOrWhiteSpace(switchVersionLabel) ? "换一版歌词" : switchVersionLabel;
+   string nextLanguage = string.IsNullOrWhiteSpace(languageStatus)
+    ? "翻译/音译：随 Apple Music 原生歌词或双语 LRC 自动识别"
+    : languageStatus;
+
    if (sourceText.Text != nextSource) sourceText.Text = nextSource;
    if (detailText.Text != nextDetail) detailText.Text = nextDetail;
-   if (timingStatusText.Text != nextTiming) timingStatusText.Text = nextTiming;
+   if (statusSummaryText.Text != nextDetail) statusSummaryText.Text = nextDetail;
    if (languageAvailabilityText.Text != nextLanguage) languageAvailabilityText.Text = nextLanguage;
    if (retryButton.IsEnabled != canRetry) retryButton.IsEnabled = canRetry;
    if (importButton.IsEnabled != canImport) importButton.IsEnabled = canImport;
-   if (switchVersionButton.IsEnabled != canSwitchVersion) switchVersionButton.IsEnabled = canSwitchVersion;
-   if (!Equals(switchVersionButton.Content, nextSwitchLabel)) switchVersionButton.Content = nextSwitchLabel;
+  }
+
+  public void SetTimingState(string timingSummary, bool canAdjustTiming) {
+   string nextTiming = string.IsNullOrWhiteSpace(timingSummary) ? "当前歌曲校时：默认（0.0 秒）" : "当前歌曲校时：" + timingSummary;
+   if (timingStatusText.Text != nextTiming) timingStatusText.Text = nextTiming;
    if (earlierLargeButton.IsEnabled != canAdjustTiming) earlierLargeButton.IsEnabled = canAdjustTiming;
    if (earlierSmallButton.IsEnabled != canAdjustTiming) earlierSmallButton.IsEnabled = canAdjustTiming;
    if (laterSmallButton.IsEnabled != canAdjustTiming) laterSmallButton.IsEnabled = canAdjustTiming;
@@ -395,17 +586,44 @@ namespace AMLyrics {
    if (resetTimingButton.IsEnabled != canAdjustTiming) resetTimingButton.IsEnabled = canAdjustTiming;
   }
 
+  public void SetVersionSwitchState(bool canSwitchVersion, string switchVersionLabel = null) {
+   string nextSwitchLabel = string.IsNullOrWhiteSpace(switchVersionLabel) ? "换一版歌词" : switchVersionLabel;
+   if (switchVersionButton.IsEnabled != canSwitchVersion) switchVersionButton.IsEnabled = canSwitchVersion;
+   if (!Equals(switchVersionButton.Content, nextSwitchLabel)) switchVersionButton.Content = nextSwitchLabel;
+  }
+
+  public void Apply(LyricsDisplaySettings settings, string source, string detail, string timingSummary, bool canRetry, bool canImport, bool canAdjustTiming, string languageStatus = null, bool canSwitchVersion = false, string switchVersionLabel = null) {
+   settings = settings == null ? new LyricsDisplaySettings() : settings.Clone();
+   settings.Normalize();
+   if (!colorDialogOpen && !IsKeyboardFocusWithin && !surface.IsKeyboardFocusWithin) {
+    ApplyAppearance(settings);
+   }
+   SetLyricState(source, detail, canRetry, canImport, languageStatus, false);
+   SetTimingState(timingSummary, canAdjustTiming);
+   SetVersionSwitchState(canSwitchVersion, switchVersionLabel);
+  }
+
   public void ApplyAppearance(LyricsDisplaySettings appearance) {
-   appearance = appearance == null ? new LyricsDisplaySettings() : appearance.Clone(); appearance.Normalize();
+   appearance = appearance == null ? new LyricsDisplaySettings() : appearance.Clone();
+   appearance.Normalize();
    applyingAppearance = true;
    try {
+    currentLineCountMode = appearance.LineCountMode;
+    currentOrientation = appearance.Orientation;
+    currentVerticalHeight = appearance.VerticalHeight;
+    currentAnimationFps = appearance.AnimationFps <= 60 ? 60 : 120;
+
     if (Math.Abs(fontSizeSlider.Value - appearance.FontSize) > 0.0001) fontSizeSlider.Value = appearance.FontSize;
+    fontSizeValueText.Text = FormatSliderValue(fontSizeSlider.Value, fontSizeSlider.Maximum);
     if (Math.Abs(opacitySlider.Value - appearance.BackgroundOpacity) > 0.0001) opacitySlider.Value = appearance.BackgroundOpacity;
+    opacityValueText.Text = FormatSliderValue(opacitySlider.Value, opacitySlider.Maximum);
+
     ApplyColor(highlightStartColor, appearance.HighlightStartHex);
     ApplyColor(highlightEndColor, appearance.HighlightEndHex);
     ApplyColor(foregroundColor, appearance.ForegroundHex);
     ApplyColor(strokeColor, appearance.StrokeHex);
     customColors = LyricsDisplaySettings.NormalizeCustomColors(appearance.CustomColors);
+
     if (strokeCheckBox.IsChecked != appearance.StrokeEnabled) strokeCheckBox.IsChecked = appearance.StrokeEnabled;
     if (shadowCheckBox.IsChecked != appearance.ShadowEnabled) shadowCheckBox.IsChecked = appearance.ShadowEnabled;
     if (animateCheckBox.IsChecked != appearance.AnimateLongLines) animateCheckBox.IsChecked = appearance.AnimateLongLines;
@@ -413,6 +631,11 @@ namespace AMLyrics {
     if (wordGlowCheckBox.IsChecked != appearance.WordGlowEnabled) wordGlowCheckBox.IsChecked = appearance.WordGlowEnabled;
     if (translationCheckBox.IsChecked != appearance.ShowTranslation) translationCheckBox.IsChecked = appearance.ShowTranslation;
     if (romanizationCheckBox.IsChecked != appearance.ShowRomanization) romanizationCheckBox.IsChecked = appearance.ShowRomanization;
+    if (adaptiveWidthSwitch.IsChecked != appearance.AdaptiveWidthEnabled) adaptiveWidthSwitch.IsChecked = appearance.AdaptiveWidthEnabled;
+    if (autoFadeSwitch.IsChecked != appearance.AutoFadeOnPauseEnabled) autoFadeSwitch.IsChecked = appearance.AutoFadeOnPauseEnabled;
+    if (duetAlignmentSwitch.IsChecked != appearance.DuetAlignmentEnabled) duetAlignmentSwitch.IsChecked = appearance.DuetAlignmentEnabled;
+    if (backgroundVocalsSwitch.IsChecked != appearance.BackgroundVocalsEnabled) backgroundVocalsSwitch.IsChecked = appearance.BackgroundVocalsEnabled;
+
     UpdateStrokeFieldState();
     if (!fontFamilyCombo.Items.Contains(appearance.FontFamilyName)) {
      var families = new List<string>((IEnumerable<string>)fontFamilyCombo.ItemsSource);
@@ -421,16 +644,512 @@ namespace AMLyrics {
     }
     SelectItem(fontFamilyCombo, appearance.FontFamilyName);
     SelectItem(fontWeightCombo, appearance.FontWeightName);
-    SelectItem(animationFpsCombo, appearance.AnimationFps == 30 ? Fps30Label : Fps60Label);
+    SelectItem(compatAnimationFpsCombo, currentAnimationFps == 60 ? Fps60Label : Fps120Label);
+    UpdateSegmentedVisuals();
     SyncColorPresetSelection();
-   } finally { applyingAppearance = false; }
+   } finally {
+    applyingAppearance = false;
+   }
   }
 
-  public void FocusFirstControl() { fontSizeSlider.Focus(); }
+  void ShowSettingsInternal(Window owner) {
+   if (settingsWindow == null || disposingWindow) return;
+   if (IsFinite(savedWindowLeft) && IsFinite(savedWindowTop)) {
+    PositionWindowWithinWorkArea(savedWindowLeft, savedWindowTop);
+   } else {
+    Rect work = SystemParameters.WorkArea;
+    double left = work.Left + (work.Width - settingsWindow.Width) / 2.0;
+    double top = work.Top + (work.Height - settingsWindow.Height) / 2.0;
+    PositionWindowWithinWorkArea(left, top);
+   }
+   if (owner != null && owner.IsVisible) {
+    try { settingsWindow.Owner = owner; } catch { }
+   }
+   if (!settingsWindow.IsVisible) {
+    settingsWindow.Show();
+   }
+   if (settingsWindow.WindowState == WindowState.Minimized) {
+    settingsWindow.WindowState = WindowState.Normal;
+   }
+   settingsWindow.Topmost = true;
+   try { settingsWindow.Activate(); } catch { }
+  }
 
-  void OnColorPresetChanged() {
-   if (applyingAppearance || syncingColorPreset) return;
-   LyricsColorPreset preset = LyricsColorPresets.FindByName(colorPresetCombo.SelectedItem as string);
+  void HideSettingsInternal() {
+   if (settingsWindow == null || disposingWindow) return;
+   if (settingsWindow.IsVisible) {
+    settingsWindow.Hide();
+   }
+  }
+
+  void PositionWindowWithinWorkArea(double desiredLeft, double desiredTop) {
+   Rect work = SystemParameters.WorkArea;
+   double w = settingsWindow.Width;
+   double h = settingsWindow.Height;
+   Rect clamped = LyricsWindowGeometry.KeepVisible(new Rect(desiredLeft, desiredTop, w, h), work, 0);
+   settingsWindow.Left = clamped.Left;
+   settingsWindow.Top = clamped.Top;
+   savedWindowLeft = clamped.Left;
+   savedWindowTop = clamped.Top;
+  }
+
+  Border BuildHeaderBar() {
+   Border header = new Border {
+    Background = Brushes.Transparent,
+    Padding = new Thickness(20, 14, 18, 10),
+    Cursor = Cursors.SizeAll
+   };
+   header.MouseLeftButtonDown += (s, e) => {
+    if (e.ChangedButton == MouseButton.Left && !(e.OriginalSource is Button)) {
+     try { settingsWindow.DragMove(); } catch { }
+    }
+   };
+
+   DockPanel dock = new DockPanel { LastChildFill = true };
+
+   Button closeBtn = new Button {
+    Width = 30,
+    Height = 30,
+    Cursor = Cursors.Hand,
+    ToolTip = "关闭设置 (Esc)",
+    Style = CreateCircularCloseButtonStyle()
+   };
+   closeBtn.Content = CreateCloseGlyph();
+   AutomationProperties.SetName(closeBtn, "关闭设置");
+   closeBtn.Click += (s, e) => RaiseEvent(DismissRequested);
+   DockPanel.SetDock(closeBtn, Dock.Right);
+   dock.Children.Add(closeBtn);
+
+   StackPanel brand = new StackPanel {
+    Orientation = Orientation.Horizontal,
+    VerticalAlignment = VerticalAlignment.Center
+   };
+   brand.Children.Add(BuildMonochromeAppLogo(28));
+   brand.Children.Add(new TextBlock {
+    Text = "桌面歌词设置",
+    FontSize = 18,
+    FontWeight = FontWeights.SemiBold,
+    Foreground = InkBrush,
+    VerticalAlignment = VerticalAlignment.Center,
+    Margin = new Thickness(10, 0, 0, 0)
+   });
+   dock.Children.Add(brand);
+
+   header.Child = dock;
+   return header;
+  }
+
+  static UIElement BuildMonochromeAppLogo(double size) {
+   // 1:1 monochrome vector match to src/assets/app.ico:
+   // Charcoal #1F2025 squircle + Paper White #FFFFFF speech bubble with bottom-left tail
+   // + Charcoal #1F2025 beamed eighth note on left & two lyric bars on right.
+   Canvas canvas = new Canvas { Width = 64, Height = 64 };
+
+   // Charcoal squircle
+   Rectangle squircle = new Rectangle {
+    Width = 64,
+    Height = 64,
+    RadiusX = 16,
+    RadiusY = 16,
+    Fill = CharcoalBrush
+   };
+   canvas.Children.Add(squircle);
+
+   // Paper White speech bubble with bottom-left tail
+   System.Windows.Shapes.Path bubble = new System.Windows.Shapes.Path {
+    Fill = PaperWhiteBrush,
+    Data = Geometry.Parse("M 18,14 L 46,14 A 8,8 0 0 1 54,22 L 54,39 A 8,8 0 0 1 46,47 L 26,47 L 15,54 L 18,44 A 8,8 0 0 1 10,39 L 10,22 A 8,8 0 0 1 18,14 Z")
+   };
+   canvas.Children.Add(bubble);
+
+   // Beamed eighth note (left side of bubble) in Charcoal #1F2025
+   System.Windows.Shapes.Path noteBeam = new System.Windows.Shapes.Path {
+    Fill = CharcoalBrush,
+    Data = Geometry.Parse("M 21,23 L 32,20.5 L 32,24 L 21,26.5 Z")
+   };
+   canvas.Children.Add(noteBeam);
+
+   Rectangle stemLeft = new Rectangle { Width = 2.6, Height = 12.5, Fill = CharcoalBrush };
+   Canvas.SetLeft(stemLeft, 21);
+   Canvas.SetTop(stemLeft, 24.5);
+   canvas.Children.Add(stemLeft);
+
+   Rectangle stemRight = new Rectangle { Width = 2.6, Height = 12.5, Fill = CharcoalBrush };
+   Canvas.SetLeft(stemRight, 29.4);
+   Canvas.SetTop(stemRight, 22);
+   canvas.Children.Add(stemRight);
+
+   Ellipse headLeft = new Ellipse { Width = 6.2, Height = 4.6, Fill = CharcoalBrush };
+   Canvas.SetLeft(headLeft, 17.4);
+   Canvas.SetTop(headLeft, 35.2);
+   canvas.Children.Add(headLeft);
+
+   Ellipse headRight = new Ellipse { Width = 6.2, Height = 4.6, Fill = CharcoalBrush };
+   Canvas.SetLeft(headRight, 25.8);
+   Canvas.SetTop(headRight, 32.8);
+   canvas.Children.Add(headRight);
+
+   // Two horizontal lyric bars (right side of bubble) in Charcoal #1F2025
+   Rectangle barTop = new Rectangle { Width = 12.5, Height = 3.2, RadiusX = 1.6, RadiusY = 1.6, Fill = CharcoalBrush };
+   Canvas.SetLeft(barTop, 36);
+   Canvas.SetTop(barTop, 25.5);
+   canvas.Children.Add(barTop);
+
+   Rectangle barBottom = new Rectangle { Width = 9.5, Height = 3.2, RadiusX = 1.6, RadiusY = 1.6, Fill = CharcoalBrush };
+   Canvas.SetLeft(barBottom, 36);
+   Canvas.SetTop(barBottom, 32.5);
+   canvas.Children.Add(barBottom);
+
+   return new Viewbox {
+    Width = size,
+    Height = size,
+    Stretch = Stretch.Uniform,
+    Child = canvas
+   };
+  }
+
+  static UIElement CreateCloseGlyph() {
+   return new System.Windows.Shapes.Path {
+    Data = Geometry.Parse("M 1,1 L 9,9 M 9,1 L 1,9"),
+    Stroke = InkBrush,
+    StrokeThickness = 1.7,
+    StrokeStartLineCap = PenLineCap.Round,
+    StrokeEndLineCap = PenLineCap.Round,
+    Width = 10,
+    Height = 10,
+    HorizontalAlignment = HorizontalAlignment.Center,
+    VerticalAlignment = VerticalAlignment.Center
+   };
+  }
+
+  Button CreateSidebarNavButton(string label, int pageIndex) {
+   Button btn = new Button {
+    Content = label,
+    Height = 38,
+    Margin = new Thickness(0, 0, 0, 6),
+    Padding = new Thickness(16, 0, 14, 0),
+    HorizontalContentAlignment = HorizontalAlignment.Left,
+    VerticalContentAlignment = VerticalAlignment.Center,
+    FontSize = 13.5,
+    Cursor = Cursors.Hand,
+    Style = CreateSidebarPillStyle()
+   };
+   AutomationProperties.SetName(btn, label + "设置页");
+   btn.Click += (s, e) => SelectPage(pageIndex);
+   return btn;
+  }
+
+  void UpdateSidebarVisuals() {
+   for (int i = 0; i < PageCount; i++) {
+    bool active = i == activePageIndex;
+    navButtons[i].Background = active ? CharcoalBrush : Brushes.Transparent;
+    navButtons[i].Foreground = active ? CloudCardBrush : BodyGrayBrush;
+    navButtons[i].FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
+    navButtons[i].Tag = active ? "active" : null;
+   }
+  }
+
+  // Page 0: 布局与显示
+  FrameworkElement BuildLayoutAndDisplayPage(
+   out Button doubleBtn, out Button singleBtn,
+   out Button horizBtn, out Button vertBtn,
+   out Slider sizeSlider, out TextBlock sizeValue,
+   out ComboBox familyCombo, out ComboBox weightCombo,
+   out Slider bgSlider, out TextBlock bgValue,
+   out CheckBox adaptiveSwitch, out CheckBox fadeSwitch,
+   out CheckBox duetSwitch, out CheckBox bgVocalsSwitch) {
+
+   StackPanel page = new StackPanel { Orientation = Orientation.Vertical };
+
+   // Card 1: 排版模式 (单行/双行, 横排/竖排)
+   StackPanel modeContent = new StackPanel { Orientation = Orientation.Vertical };
+   Grid modeGrid = new Grid();
+   modeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+   modeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+   modeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+   StackPanel lineCol = new StackPanel();
+   lineCol.Children.Add(MakeCardLabel("显示行数", new Thickness(0, 0, 0, 6)));
+   Border lineSeg = CreateSegmentedPair("双行", "单行", "双行歌词模式", "单行歌词模式", out doubleBtn, out singleBtn,
+    () => SetLineCountMode(LyricsLineCountMode.Double, true),
+    () => SetLineCountMode(LyricsLineCountMode.Single, true));
+   lineCol.Children.Add(lineSeg);
+   Grid.SetColumn(lineCol, 0);
+   modeGrid.Children.Add(lineCol);
+
+   StackPanel orientCol = new StackPanel();
+   orientCol.Children.Add(MakeCardLabel("排版方向", new Thickness(0, 0, 0, 6)));
+   Border orientSeg = CreateSegmentedPair("横排", "竖排", "横排歌词模式", "竖排歌词模式", out horizBtn, out vertBtn,
+    () => SetOrientation(LyricsOrientation.Horizontal, true),
+    () => SetOrientation(LyricsOrientation.Vertical, true));
+   orientCol.Children.Add(orientSeg);
+   Grid.SetColumn(orientCol, 2);
+   modeGrid.Children.Add(orientCol);
+
+   modeContent.Children.Add(modeGrid);
+   page.Children.Add(WrapCloudCard(modeContent, new Thickness(0, 0, 0, 12)));
+
+   // Card 2: 字体与背景
+   StackPanel typoContent = new StackPanel { Orientation = Orientation.Vertical };
+
+   // Font size row
+   Grid sizeRow = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+   sizeRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(64) });
+   sizeRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+   sizeRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(34) });
+   sizeRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+   sizeRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+   sizeRow.Children.Add(MakeCardLabel("字号", new Thickness(0)));
+   Slider localSizeSlider = new Slider {
+    Minimum = LyricsLayoutMetrics.MinimumFontSize,
+    Maximum = LyricsLayoutMetrics.MaximumFontSize,
+    Value = LyricsLayoutMetrics.DefaultFontSize,
+    TickFrequency = 1,
+    IsSnapToTickEnabled = true,
+    VerticalAlignment = VerticalAlignment.Center,
+    Style = CreateBevelSliderStyle()
+   };
+   sizeSlider = localSizeSlider;
+   AutomationProperties.SetName(localSizeSlider, "歌词字号");
+   Grid.SetColumn(localSizeSlider, 1);
+   sizeRow.Children.Add(localSizeSlider);
+
+   TextBlock localSizeValue = new TextBlock {
+    Text = FormatSliderValue(localSizeSlider.Value, localSizeSlider.Maximum),
+    Foreground = BodyGrayBrush,
+    FontSize = 12,
+    HorizontalAlignment = HorizontalAlignment.Right,
+    VerticalAlignment = VerticalAlignment.Center,
+    Margin = new Thickness(0, 0, 8, 0)
+   };
+   sizeValue = localSizeValue;
+   Grid.SetColumn(localSizeValue, 2);
+   sizeRow.Children.Add(localSizeValue);
+
+   Button decBtn = MakeSecondaryPillButton("A−", "减小歌词字号", delegate { localSizeSlider.Value = Math.Max(localSizeSlider.Minimum, localSizeSlider.Value - 1); });
+   decBtn.Height = 28;
+   decBtn.Padding = new Thickness(10, 0, 10, 0);
+   decBtn.Margin = new Thickness(0, 0, 4, 0);
+   Grid.SetColumn(decBtn, 3);
+   sizeRow.Children.Add(decBtn);
+
+   Button incBtn = MakeSecondaryPillButton("A＋", "增大歌词字号", delegate { localSizeSlider.Value = Math.Min(localSizeSlider.Maximum, localSizeSlider.Value + 1); });
+   incBtn.Height = 28;
+   incBtn.Padding = new Thickness(10, 0, 10, 0);
+   incBtn.Margin = new Thickness(0);
+   Grid.SetColumn(incBtn, 4);
+   sizeRow.Children.Add(incBtn);
+
+   localSizeSlider.ValueChanged += (s, e) => {
+    localSizeValue.Text = FormatSliderValue(localSizeSlider.Value, localSizeSlider.Maximum);
+    RaiseAppearanceChanged();
+   };
+   typoContent.Children.Add(sizeRow);
+
+   // Font family + weight row
+   Grid fontRow = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+   fontRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+   fontRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+   fontRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+   familyCombo = CreateInlineComboBox(fontRow, 0, "字体", new[] { "Segoe UI", "Microsoft YaHei UI", "微软雅黑", "等线" }, "歌词字体样式", 40);
+   weightCombo = CreateInlineComboBox(fontRow, 2, "字重", new[] { "常规", "半粗", "粗体" }, "歌词字体粗细", 40);
+   typoContent.Children.Add(fontRow);
+
+   // Background opacity row
+   Grid opRow = new Grid();
+   opRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(64) });
+   opRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+   opRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(40) });
+   opRow.Children.Add(MakeCardLabel("背景透明", new Thickness(0)));
+   Slider localBgSlider = new Slider {
+    Minimum = 0,
+    Maximum = 1,
+    Value = 0,
+    SmallChange = 0.05,
+    LargeChange = 0.1,
+    VerticalAlignment = VerticalAlignment.Center,
+    Style = CreateBevelSliderStyle()
+   };
+   bgSlider = localBgSlider;
+   AutomationProperties.SetName(localBgSlider, "歌词背景透明度");
+   Grid.SetColumn(localBgSlider, 1);
+   opRow.Children.Add(localBgSlider);
+
+   TextBlock localBgValue = new TextBlock {
+    Text = "0%",
+    Foreground = BodyGrayBrush,
+    FontSize = 12,
+    HorizontalAlignment = HorizontalAlignment.Right,
+    VerticalAlignment = VerticalAlignment.Center
+   };
+   bgValue = localBgValue;
+   Grid.SetColumn(localBgValue, 2);
+   opRow.Children.Add(localBgValue);
+   localBgSlider.ValueChanged += (s, e) => {
+    localBgValue.Text = FormatSliderValue(localBgSlider.Value, localBgSlider.Maximum);
+    RaiseAppearanceChanged();
+   };
+   typoContent.Children.Add(opRow);
+
+   page.Children.Add(WrapCloudCard(typoContent, new Thickness(0, 0, 0, 12)));
+
+   // Card 3: 智能显示开关 (2x2 Bevel pill switches)
+   StackPanel behaviorContent = new StackPanel { Orientation = Orientation.Vertical };
+   behaviorContent.Children.Add(MakeCardLabel("显示增强", new Thickness(0, 0, 0, 8)));
+
+   Grid switchGrid = new Grid();
+   switchGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+   switchGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
+   switchGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+   switchGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+   switchGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(10) });
+   switchGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+   adaptiveSwitch = AddCompactSwitchCell(switchGrid, 0, 0, "Pure Mode 自适应宽度", "按当前歌词收缩宽度", true, "Pure Mode 自适应宽度");
+   fadeSwitch = AddCompactSwitchCell(switchGrid, 0, 2, "暂停 5 秒自动淡出", "恢复播放立即显现", true, "暂停 5 秒自动淡出");
+   duetSwitch = AddCompactSwitchCell(switchGrid, 2, 0, "对唱左右分轨", "区分主唱与对唱位置", true, "对唱左右分轨");
+   bgVocalsSwitch = AddCompactSwitchCell(switchGrid, 2, 2, "背景和声轻量化", "独立轻柔呈现和声", true, "背景和声轻量化");
+
+   behaviorContent.Children.Add(switchGrid);
+   page.Children.Add(WrapCloudCard(behaviorContent, new Thickness(0)));
+
+   return page;
+  }
+
+  // Page 1: 主题与配色
+  FrameworkElement BuildThemeAndColorsPage(
+   out TextBlock activeBadge,
+   out ColorField hlStart, out ColorField hlEnd,
+   out ColorField fgField, out ColorField strokeField,
+   out CheckBox strokeToggle) {
+
+   StackPanel page = new StackPanel { Orientation = Orientation.Vertical };
+
+   // Card 1: 7-preset gradient swatch cards grid
+   StackPanel presetContent = new StackPanel { Orientation = Orientation.Vertical };
+   DockPanel presetHeader = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
+   activeBadge = new TextBlock {
+    Text = LyricsColorPresets.DefaultPresetName,
+    Foreground = BodyGrayBrush,
+    FontSize = 12,
+    VerticalAlignment = VerticalAlignment.Center
+   };
+   DockPanel.SetDock(activeBadge, Dock.Right);
+   presetHeader.Children.Add(activeBadge);
+   presetHeader.Children.Add(MakeCardLabel("预设配色方案", new Thickness(0)));
+   presetContent.Children.Add(presetHeader);
+
+   UniformGrid swatchGrid = new UniformGrid { Columns = 4, Rows = 2 };
+   IList<LyricsColorPreset> allPresets = LyricsColorPresets.All;
+   for (int i = 0; i < allPresets.Count; i++) {
+    LyricsColorPreset preset = allPresets[i];
+    Border card = CreatePresetSwatchCard(preset);
+    swatchGrid.Children.Add(card);
+   }
+   presetContent.Children.Add(swatchGrid);
+   page.Children.Add(WrapCloudCard(presetContent, new Thickness(0, 0, 0, 12)));
+
+   // Card 2: 2x2 custom color row
+   StackPanel customContent = new StackPanel { Orientation = Orientation.Vertical };
+   customContent.Children.Add(MakeCardLabel("自定义色彩（支持 HEX 与 16 槽调色盘）", new Thickness(0, 0, 0, 10)));
+
+   Grid colorGrid = new Grid();
+   colorGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+   colorGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
+   colorGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+   colorGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+   colorGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(10) });
+   colorGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+   hlStart = CreateColorFieldCell(colorGrid, 0, 0, "已唱主色", "#FF2A85", "已唱主色（HEX）", null);
+   hlEnd = CreateColorFieldCell(colorGrid, 0, 2, "已唱渐变", "#00F0FF", "已唱渐变（HEX）", null);
+   fgField = CreateColorFieldCell(colorGrid, 2, 0, "未唱颜色", "#F4F8FF", "歌词字体颜色（HEX）", null);
+
+   strokeToggle = CreateCheckboxControl("描边", true, "使用文字描边提升可读性");
+   strokeToggle.Checked += (s, e) => { UpdateStrokeFieldState(); RaiseAppearanceChanged(); };
+   strokeToggle.Unchecked += (s, e) => { UpdateStrokeFieldState(); RaiseAppearanceChanged(); };
+   strokeField = CreateColorFieldCell(colorGrid, 2, 2, "描边颜色", "#140B24", "歌词描边颜色（HEX）", strokeToggle);
+
+   customContent.Children.Add(colorGrid);
+   page.Children.Add(WrapCloudCard(customContent, new Thickness(0)));
+
+   return page;
+  }
+
+  Border CreatePresetSwatchCard(LyricsColorPreset preset) {
+   Color startColor;
+   Color endColor;
+   if (!TryReadColor(preset.HighlightStartHex, out startColor)) startColor = Color.FromRgb(0xFF, 0x2A, 0x85);
+   if (!TryReadColor(preset.HighlightEndHex, out endColor)) endColor = Color.FromRgb(0x00, 0xF0, 0xFF);
+
+   LinearGradientBrush swatchGrad = new LinearGradientBrush(startColor, endColor, new Point(0, 0.5), new Point(1, 0.5));
+   swatchGrad.Freeze();
+
+   Border swatchBar = new Border {
+    Height = 20,
+    CornerRadius = new CornerRadius(10),
+    Background = swatchGrad,
+    Margin = new Thickness(0, 0, 0, 6)
+   };
+
+   DockPanel labelRow = new DockPanel { LastChildFill = true };
+   Border activeDot = new Border {
+    Width = 7,
+    Height = 7,
+    CornerRadius = new CornerRadius(3.5),
+    Background = CharcoalBrush,
+    VerticalAlignment = VerticalAlignment.Center,
+    Margin = new Thickness(4, 0, 0, 0),
+    Visibility = Visibility.Collapsed
+   };
+   DockPanel.SetDock(activeDot, Dock.Right);
+   labelRow.Children.Add(activeDot);
+
+   TextBlock title = new TextBlock {
+    Text = preset.Name,
+    FontSize = 11.5,
+    Foreground = InkBrush,
+    TextTrimming = TextTrimming.CharacterEllipsis,
+    VerticalAlignment = VerticalAlignment.Center
+   };
+   labelRow.Children.Add(title);
+
+   StackPanel inner = new StackPanel { Orientation = Orientation.Vertical };
+   inner.Children.Add(swatchBar);
+   inner.Children.Add(labelRow);
+
+   Border card = new Border {
+    Background = PaperWhiteBrush,
+    CornerRadius = new CornerRadius(12),
+    Padding = new Thickness(8, 7, 8, 7),
+    Margin = new Thickness(0, 0, 8, 8),
+    BorderThickness = new Thickness(1.5),
+    BorderBrush = Brushes.Transparent,
+    Cursor = Cursors.Hand,
+    Focusable = true,
+    ToolTip = preset.Name + "（" + preset.Category + "）",
+    Child = inner
+   };
+   AutomationProperties.SetName(card, "配色方案 " + preset.Name);
+
+   LyricsColorPreset captured = preset;
+   card.MouseLeftButtonDown += (s, e) => {
+    ApplyPresetImmediate(captured);
+    e.Handled = true;
+   };
+   card.KeyDown += (s, e) => {
+    if (e.Key == Key.Enter || e.Key == Key.Space) {
+     ApplyPresetImmediate(captured);
+     e.Handled = true;
+    }
+   };
+
+   presetCards.Add(new PresetCardRef { Preset = preset, Card = card, Title = title, ActiveDot = activeDot });
+   return card;
+  }
+
+  void ApplyPresetImmediate(LyricsColorPreset preset) {
    if (preset == null) return;
    applyingAppearance = true;
    try {
@@ -441,145 +1160,452 @@ namespace AMLyrics {
    } finally {
     applyingAppearance = false;
    }
+   SyncColorPresetSelection();
    RaiseAppearanceChanged();
   }
 
-  void SyncColorPresetSelection() {
-   string matched = LyricsColorPresets.MatchPresetName(
-    highlightStartColor.Hex,
-    highlightEndColor.Hex,
-    foregroundColor.Hex,
-    strokeColor.Hex);
-   syncingColorPreset = true;
-   try {
-    SelectItem(colorPresetCombo, matched);
-   } finally {
-    syncingColorPreset = false;
-   }
+  // Page 2: 动效与性能
+  FrameworkElement BuildMotionAndPerformancePage(
+   out Button fps120Btn, out Button fps60Btn,
+   out CheckBox floatSwitch, out CheckBox glowSwitch,
+   out CheckBox shadowSwitch, out CheckBox longLineSwitch) {
+
+   StackPanel page = new StackPanel { Orientation = Orientation.Vertical };
+
+   // Card 1: 动效帧率
+   DockPanel fpsRow = new DockPanel { LastChildFill = true };
+   Border fpsSeg = CreateSegmentedPair("120 帧 · 丝滑", "60 帧 · 省电", "120 帧丝滑模式", "60 帧省电模式", out fps120Btn, out fps60Btn,
+    () => SetAnimationFps(120, true),
+    () => SetAnimationFps(60, true));
+   fpsSeg.Width = 210;
+   DockPanel.SetDock(fpsSeg, Dock.Right);
+   fpsRow.Children.Add(fpsSeg);
+
+   StackPanel fpsMeta = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+   fpsMeta.Children.Add(MakeCardLabel("动效帧率", new Thickness(0, 0, 0, 2)));
+   fpsMeta.Children.Add(MakeHelperText("逐字扫光播放时的刷新频率，暂停时自动降频"));
+   fpsRow.Children.Add(fpsMeta);
+
+   page.Children.Add(WrapCloudCard(fpsRow, new Thickness(0, 0, 0, 12)));
+
+   // Card 2: 4 Bevel pill switches
+   StackPanel fxList = new StackPanel { Orientation = Orientation.Vertical };
+   floatSwitch = AddFullSwitchRow(fxList, "逐字微膨胀动效", "当前演唱字词柔和微抬，增强节奏聚焦", false, "逐字微膨胀动效", true);
+   glowSwitch = AddFullSwitchRow(fxList, "已唱霓虹柔光", "为已唱区域叠加柔和外发光层次", false, "已唱霓虹柔光", true);
+   shadowSwitch = AddFullSwitchRow(fxList, "文字轻阴影", "在复杂明亮壁纸下保持清晰可读性", true, "文字轻阴影", true);
+   longLineSwitch = AddFullSwitchRow(fxList, "超长句平滑滚动跟随", "长歌词自动居中跟随当前唱词，关闭则省略截断", true, "超长句平滑滚动跟随", false);
+
+   page.Children.Add(WrapCloudCard(fxList, new Thickness(0)));
+   return page;
   }
 
-  void UpdateStrokeFieldState() {
-   bool enabled = strokeCheckBox.IsChecked == true;
-   strokeColor.Box.IsEnabled = enabled;
-   strokeColor.PickerButton.IsEnabled = enabled;
-   strokeColor.Swatch.Opacity = enabled ? 1.0 : 0.45;
-  }
+  // Page 3: 歌词与语言
+  FrameworkElement BuildLyricsAndLanguagePage(
+   out Ellipse cacheDot, out TextBlock cacheBadge,
+   out TextBlock srcText, out TextBlock detText,
+   out Button switchBtn, out Button retryBtn, out Button importBtn,
+   out CheckBox transSwitch, out CheckBox romanSwitch, out TextBlock langText) {
 
-  StackPanel AddGroup(string title) {
-   StackPanel group = new StackPanel { Margin = new Thickness(8, 2, 8, 8) };
-   TextBlock heading = new TextBlock {
-    Text = title, Foreground = new SolidColorBrush(Color.FromRgb(204, 78, 108)), FontWeight = FontWeights.SemiBold,
-    Margin = new Thickness(0, 6, 0, 6)
+   StackPanel page = new StackPanel { Orientation = Orientation.Vertical };
+
+   // Card 1: Apple Native Cache status + source/detail + action pills
+   StackPanel sourceCard = new StackPanel { Orientation = Orientation.Vertical };
+
+   Border statusPill = new Border {
+    Background = PaperWhiteBrush,
+    CornerRadius = new CornerRadius(12),
+    Padding = new Thickness(10, 4, 12, 4),
+    HorizontalAlignment = HorizontalAlignment.Left,
+    Margin = new Thickness(0, 0, 0, 10)
    };
-   AutomationProperties.SetName(heading, title + "设置分组");
-   group.Children.Add(heading); return group;
-  }
-
-  static TextBlock CreateSectionHeadingText(string title) {
-   return new TextBlock {
-    Text = title,
-    Foreground = new SolidColorBrush(Color.FromRgb(204, 78, 108)),
+   StackPanel statusPillRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+   cacheDot = new Ellipse {
+    Width = 8,
+    Height = 8,
+    Fill = InactiveDotBrush,
+    VerticalAlignment = VerticalAlignment.Center,
+    Margin = new Thickness(0, 0, 7, 0)
+   };
+   cacheBadge = new TextBlock {
+    Text = "在线多源 / 本地歌词",
+    FontSize = 11.5,
     FontWeight = FontWeights.SemiBold,
-    FontSize = 12.5
-   };
-  }
-
-  static void AddSectionHeading(Panel parent, string title, Thickness margin) {
-   TextBlock heading = CreateSectionHeadingText(title);
-   heading.Margin = margin;
-   AutomationProperties.SetName(heading, title + "分组");
-   parent.Children.Add(heading);
-  }
-
-  Slider AddFontSizeRow(Panel parent) {
-   Grid row = new Grid { Margin = new Thickness(0, 2, 0, 4) };
-   row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(70) });
-   row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-   row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(34) });
-   row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-   row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-   row.Children.Add(new TextBlock { Text = "字号", Foreground = new SolidColorBrush(Color.FromRgb(31, 32, 38)), VerticalAlignment = VerticalAlignment.Center });
-   Slider slider = new Slider {
-    Minimum = LyricsLayoutMetrics.MinimumFontSize,
-    Maximum = LyricsLayoutMetrics.MaximumFontSize,
-    Value = LyricsLayoutMetrics.DefaultFontSize,
-    TickFrequency = 1,
+    Foreground = InkBrush,
     VerticalAlignment = VerticalAlignment.Center
    };
-   AutomationProperties.SetName(slider, "歌词字号"); Grid.SetColumn(slider, 1); row.Children.Add(slider);
-   TextBlock valueText = new TextBlock {
-    Foreground = new SolidColorBrush(Color.FromRgb(88, 91, 101)),
-    HorizontalAlignment = HorizontalAlignment.Right,
-    VerticalAlignment = VerticalAlignment.Center,
-    Margin = new Thickness(0, 0, 6, 0)
+   statusPillRow.Children.Add(cacheDot);
+   statusPillRow.Children.Add(cacheBadge);
+   statusPill.Child = statusPillRow;
+   sourceCard.Children.Add(statusPill);
+
+   srcText = new TextBlock {
+    Text = "歌词来源：未选择",
+    FontSize = 13.5,
+    FontWeight = FontWeights.SemiBold,
+    Foreground = InkBrush,
+    TextWrapping = TextWrapping.Wrap,
+    Margin = new Thickness(0, 0, 0, 4)
    };
-   valueText.Text = FormatSliderValue(slider.Value, slider.Maximum);
-   Grid.SetColumn(valueText, 2); row.Children.Add(valueText);
-   Button dec = MakeButton("A−", "减小歌词字号", delegate { slider.Value = Math.Max(slider.Minimum, slider.Value - 1); });
-   dec.MinHeight = 26; dec.Padding = new Thickness(8, 2, 8, 2); dec.Margin = new Thickness(0, 0, 4, 0);
-   Grid.SetColumn(dec, 3); row.Children.Add(dec);
-   Button inc = MakeButton("A＋", "增大歌词字号", delegate { slider.Value = Math.Min(slider.Maximum, slider.Value + 1); });
-   inc.MinHeight = 26; inc.Padding = new Thickness(8, 2, 8, 2); inc.Margin = new Thickness(0);
-   Grid.SetColumn(inc, 4); row.Children.Add(inc);
-   slider.ValueChanged += (s, e) => { valueText.Text = FormatSliderValue(slider.Value, slider.Maximum); RaiseAppearanceChanged(); };
-   parent.Children.Add(row);
-   return slider;
+   detText = new TextBlock {
+    Text = "状态：等待播放",
+    FontSize = 12,
+    Foreground = BodyGrayBrush,
+    TextWrapping = TextWrapping.Wrap,
+    Margin = new Thickness(0, 0, 0, 12)
+   };
+   AutomationProperties.SetName(srcText, "歌词来源");
+   AutomationProperties.SetName(detText, "歌词状态详情");
+   sourceCard.Children.Add(srcText);
+   sourceCard.Children.Add(detText);
+
+   StackPanel actionRow = new StackPanel { Orientation = Orientation.Horizontal };
+   switchBtn = MakePrimaryPillButton("换一版歌词", "在当前歌曲的不同词源最佳版本间切换", delegate { if (switchVersion != null) switchVersion(); });
+   switchBtn.Margin = new Thickness(0, 0, 8, 0);
+   retryBtn = MakeSecondaryPillButton("重试", "重新获取歌词", delegate { if (retry != null) retry(); });
+   retryBtn.Margin = new Thickness(0, 0, 8, 0);
+   importBtn = MakeSecondaryPillButton("本地导入", "导入本地歌词（*.lrc;*.yrc;*.qrc;*.krc;*.ttml;*.txt）", delegate { if (import != null) import(); });
+   importBtn.Margin = new Thickness(0);
+   actionRow.Children.Add(switchBtn);
+   actionRow.Children.Add(retryBtn);
+   actionRow.Children.Add(importBtn);
+   sourceCard.Children.Add(actionRow);
+
+   page.Children.Add(WrapCloudCard(sourceCard, new Thickness(0, 0, 0, 12)));
+
+   // Card 2: 翻译与音译
+   StackPanel langCard = new StackPanel { Orientation = Orientation.Vertical };
+   transSwitch = AddFullSwitchRow(langCard, "显示翻译", "在副轨显示中文译文（支持原生与多语歌词）", false, "显示歌词翻译", true);
+   romanSwitch = AddFullSwitchRow(langCard, "显示音译", "在副轨显示罗马音/音译（双开自动紧凑三轨）", false, "显示歌词音译", false);
+
+   langText = new TextBlock {
+    Text = "翻译/音译：随 Apple Music 原生歌词或双语 LRC 自动识别",
+    Foreground = BodyGrayBrush,
+    FontSize = 11.5,
+    TextWrapping = TextWrapping.Wrap,
+    Margin = new Thickness(0, 10, 0, 0)
+   };
+   AutomationProperties.SetName(langText, "翻译与音译状态");
+   langCard.Children.Add(langText);
+
+   page.Children.Add(WrapCloudCard(langCard, new Thickness(0)));
+   return page;
   }
 
-  Slider AddSlider(Panel parent, string label, double minimum, double maximum, double value, string accessibleName) {
-   Grid row = new Grid { Margin = new Thickness(0, 2, 0, 4) };
-   row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(70) });
-   row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-   row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(42) });
-   row.Children.Add(new TextBlock { Text = label, Foreground = new SolidColorBrush(Color.FromRgb(31, 32, 38)), VerticalAlignment = VerticalAlignment.Center });
-   Slider slider = new Slider { Minimum = minimum, Maximum = maximum, Value = value, TickFrequency = maximum > 2 ? 1 : 0.1, VerticalAlignment = VerticalAlignment.Center };
-   AutomationProperties.SetName(slider, accessibleName); Grid.SetColumn(slider, 1); row.Children.Add(slider);
-   TextBlock valueText = new TextBlock { Foreground = new SolidColorBrush(Color.FromRgb(88, 91, 101)), HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
-   valueText.Text = FormatSliderValue(value, maximum); Grid.SetColumn(valueText, 2); row.Children.Add(valueText);
-   slider.ValueChanged += (s, e) => { valueText.Text = FormatSliderValue(slider.Value, maximum); RaiseAppearanceChanged(); };
-   parent.Children.Add(row); return slider;
+  // Page 4: 校时与状态
+  FrameworkElement BuildTimingAndStatusPage(
+   out TextBlock timingText,
+   out Button earlyLarge, out Button earlySmall,
+   out Button lateSmall, out Button lateLarge,
+   out Button resetBtn, out TextBlock summaryText) {
+
+   StackPanel page = new StackPanel { Orientation = Orientation.Vertical };
+
+   // Card 1: 当前歌曲偏移 + 5 pill buttons
+   StackPanel timingCard = new StackPanel { Orientation = Orientation.Vertical };
+   timingCard.Children.Add(MakeCardLabel("单曲校时微调", new Thickness(0, 0, 0, 8)));
+
+   Border offsetBadge = new Border {
+    Background = PaperWhiteBrush,
+    CornerRadius = new CornerRadius(14),
+    Padding = new Thickness(12, 5, 12, 5),
+    HorizontalAlignment = HorizontalAlignment.Left,
+    Margin = new Thickness(0, 0, 0, 12)
+   };
+   timingText = new TextBlock {
+    Text = "当前歌曲校时：默认（0.0 秒）",
+    FontSize = 12.5,
+    FontWeight = FontWeights.SemiBold,
+    Foreground = InkBrush
+   };
+   AutomationProperties.SetName(timingText, "当前歌曲校时状态");
+   offsetBadge.Child = timingText;
+   timingCard.Children.Add(offsetBadge);
+
+   StackPanel pillsRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 10) };
+   lateLarge = MakeSecondaryPillButton("-0.5s", "当前歌曲歌词延后 0.5 秒", delegate { if (adjustTiming != null) adjustTiming(-0.5); });
+   lateSmall = MakeSecondaryPillButton("-0.1s", "当前歌曲歌词延后 0.1 秒", delegate { if (adjustTiming != null) adjustTiming(-0.1); });
+   earlySmall = MakeSecondaryPillButton("+0.1s", "当前歌曲歌词提前 0.1 秒", delegate { if (adjustTiming != null) adjustTiming(0.1); });
+   earlyLarge = MakeSecondaryPillButton("+0.5s", "当前歌曲歌词提前 0.5 秒", delegate { if (adjustTiming != null) adjustTiming(0.5); });
+   resetBtn = MakePrimaryPillButton("归零", "恢复当前歌曲默认校时", delegate { if (resetTiming != null) resetTiming(); });
+
+   lateLarge.Margin = new Thickness(0, 0, 6, 0);
+   lateSmall.Margin = new Thickness(0, 0, 6, 0);
+   earlySmall.Margin = new Thickness(0, 0, 6, 0);
+   earlyLarge.Margin = new Thickness(0, 0, 8, 0);
+   resetBtn.Margin = new Thickness(0);
+
+   pillsRow.Children.Add(lateLarge);
+   pillsRow.Children.Add(lateSmall);
+   pillsRow.Children.Add(earlySmall);
+   pillsRow.Children.Add(earlyLarge);
+   pillsRow.Children.Add(resetBtn);
+   timingCard.Children.Add(pillsRow);
+
+   timingCard.Children.Add(MakeHelperText("按当前歌曲与词源分别保存（范围 ±15.0 秒，即时自动生效）"));
+   page.Children.Add(WrapCloudCard(timingCard, new Thickness(0, 0, 0, 12)));
+
+   // Card 2: 快捷键与状态说明
+   StackPanel infoCard = new StackPanel { Orientation = Orientation.Vertical };
+   infoCard.Children.Add(MakeCardLabel("快捷键与运行状态", new Thickness(0, 0, 0, 8)));
+
+   AddShortcutRow(infoCard, "Ctrl + Alt + L", "显示 / 恢复桌面歌词");
+   AddShortcutRow(infoCard, "Ctrl + Alt + Shift + L", "锁定 / 解锁鼠标穿透");
+   AddShortcutRow(infoCard, "Ctrl + O / Ctrl + ±", "本地导入歌词 / 增减字号");
+   AddShortcutRow(infoCard, "Esc", "关闭设置窗口或隐藏歌词");
+
+   Border sep = new Border { Height = 1, Background = SubtleBorderBrush, Margin = new Thickness(0, 8, 0, 8) };
+   infoCard.Children.Add(sep);
+
+   summaryText = new TextBlock {
+    Text = "状态：等待播放",
+    FontSize = 12,
+    Foreground = BodyGrayBrush,
+    TextWrapping = TextWrapping.Wrap
+   };
+   infoCard.Children.Add(summaryText);
+
+   page.Children.Add(WrapCloudCard(infoCard, new Thickness(0)));
+   return page;
+  }
+
+  static void AddShortcutRow(Panel parent, string keys, string desc) {
+   DockPanel row = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+   Border keyBadge = new Border {
+    Background = PaperWhiteBrush,
+    CornerRadius = new CornerRadius(6),
+    Padding = new Thickness(7, 2, 7, 2),
+    VerticalAlignment = VerticalAlignment.Center
+   };
+   keyBadge.Child = new TextBlock {
+    Text = keys,
+    FontSize = 11,
+    FontWeight = FontWeights.SemiBold,
+    Foreground = InkBrush
+   };
+   DockPanel.SetDock(keyBadge, Dock.Left);
+   row.Children.Add(keyBadge);
+
+   row.Children.Add(new TextBlock {
+    Text = desc,
+    FontSize = 12,
+    Foreground = BodyGrayBrush,
+    VerticalAlignment = VerticalAlignment.Center,
+    Margin = new Thickness(10, 0, 0, 0)
+   });
+   parent.Children.Add(row);
+  }
+
+  static Border WrapCloudCard(UIElement child, Thickness margin) {
+   // Strictly DESIGN.md Level 1 Cloud Card (#EBF0F8): CornerRadius 16, NO visible border, NO drop shadow!
+   return new Border {
+    Background = CloudCardBrush,
+    CornerRadius = new CornerRadius(16),
+    BorderThickness = new Thickness(0),
+    Effect = null,
+    Padding = new Thickness(16, 13, 16, 13),
+    Margin = margin,
+    Child = child
+   };
+  }
+
+  static TextBlock MakeCardLabel(string text, Thickness margin) {
+   return new TextBlock {
+    Text = text,
+    FontSize = 13,
+    FontWeight = FontWeights.SemiBold,
+    Foreground = InkBrush,
+    VerticalAlignment = VerticalAlignment.Center,
+    Margin = margin
+   };
+  }
+
+  static TextBlock MakeHelperText(string text) {
+   return new TextBlock {
+    Text = text,
+    FontSize = 11.5,
+    Foreground = BodyGrayBrush,
+    TextWrapping = TextWrapping.Wrap
+   };
+  }
+
+  Border CreateSegmentedPair(string firstLabel, string secondLabel, string firstName, string secondName, out Button firstBtn, out Button secondBtn, Action onFirst, Action onSecond) {
+   Border container = new Border {
+    Background = PaperWhiteBrush,
+    CornerRadius = new CornerRadius(17),
+    Padding = new Thickness(3)
+   };
+   UniformGrid grid = new UniformGrid { Columns = 2, Rows = 1 };
+   firstBtn = CreateSegmentButton(firstLabel, firstName, onFirst);
+   secondBtn = CreateSegmentButton(secondLabel, secondName, onSecond);
+   grid.Children.Add(firstBtn);
+   grid.Children.Add(secondBtn);
+   container.Child = grid;
+   return container;
+  }
+
+  Button CreateSegmentButton(string label, string accessibleName, Action onClick) {
+   Button btn = new Button {
+    Content = label,
+    Height = 28,
+    FontSize = 12.5,
+    Cursor = Cursors.Hand,
+    Style = CreateSegmentPillStyle()
+   };
+   AutomationProperties.SetName(btn, accessibleName);
+   if (onClick != null) btn.Click += (s, e) => onClick();
+   return btn;
+  }
+
+  void SetLineCountMode(LyricsLineCountMode mode, bool notify) {
+   if (currentLineCountMode == mode) return;
+   currentLineCountMode = mode;
+   UpdateSegmentedVisuals();
+   if (notify) RaiseAppearanceChanged();
+  }
+
+  void SetOrientation(LyricsOrientation orientation, bool notify) {
+   if (currentOrientation == orientation) return;
+   currentOrientation = orientation;
+   UpdateSegmentedVisuals();
+   if (notify) RaiseAppearanceChanged();
+  }
+
+  void SetAnimationFps(int fps, bool notify) {
+   int normalized = fps <= 60 ? 60 : 120;
+   if (currentAnimationFps == normalized) return;
+   currentAnimationFps = normalized;
+   applyingAppearance = true;
+   try {
+    SelectItem(compatAnimationFpsCombo, currentAnimationFps == 60 ? Fps60Label : Fps120Label);
+   } finally {
+    applyingAppearance = false;
+   }
+   UpdateSegmentedVisuals();
+   if (notify) RaiseAppearanceChanged();
+  }
+
+  void UpdateSegmentedVisuals() {
+   ApplySegmentActiveState(lineDoubleButton, currentLineCountMode == LyricsLineCountMode.Double);
+   ApplySegmentActiveState(lineSingleButton, currentLineCountMode == LyricsLineCountMode.Single);
+   ApplySegmentActiveState(orientHorizontalButton, currentOrientation == LyricsOrientation.Horizontal);
+   ApplySegmentActiveState(orientVerticalButton, currentOrientation == LyricsOrientation.Vertical);
+   ApplySegmentActiveState(fps120Button, currentAnimationFps != 60);
+   ApplySegmentActiveState(fps60Button, currentAnimationFps == 60);
+  }
+
+  static void ApplySegmentActiveState(Button btn, bool active) {
+   if (btn == null) return;
+   btn.Background = active ? CharcoalBrush : Brushes.Transparent;
+   btn.Foreground = active ? CloudCardBrush : BodyGrayBrush;
+   btn.FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
+  }
+
+  CheckBox AddCompactSwitchCell(Grid grid, int row, int column, string title, string subtitle, bool defaultValue, string accessibleName) {
+   DockPanel cell = new DockPanel { LastChildFill = true };
+   CheckBox sw = CreatePillSwitch(defaultValue, accessibleName);
+   sw.Checked += (s, e) => RaiseAppearanceChanged();
+   sw.Unchecked += (s, e) => RaiseAppearanceChanged();
+   DockPanel.SetDock(sw, Dock.Right);
+   cell.Children.Add(sw);
+
+   StackPanel labels = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
+   labels.Children.Add(new TextBlock { Text = title, FontSize = 12.5, FontWeight = FontWeights.SemiBold, Foreground = InkBrush });
+   labels.Children.Add(new TextBlock { Text = subtitle, FontSize = 11, Foreground = BodyGrayBrush });
+   cell.Children.Add(labels);
+
+   Grid.SetRow(cell, row);
+   Grid.SetColumn(cell, column);
+   grid.Children.Add(cell);
+   return sw;
+  }
+
+  CheckBox AddFullSwitchRow(Panel parent, string title, string subtitle, bool defaultValue, string accessibleName, bool addBottomSpacing) {
+   DockPanel row = new DockPanel {
+    LastChildFill = true,
+    Margin = addBottomSpacing ? new Thickness(0, 0, 0, 12) : new Thickness(0)
+   };
+   CheckBox sw = CreatePillSwitch(defaultValue, accessibleName);
+   sw.Checked += (s, e) => RaiseAppearanceChanged();
+   sw.Unchecked += (s, e) => RaiseAppearanceChanged();
+   DockPanel.SetDock(sw, Dock.Right);
+   row.Children.Add(sw);
+
+   StackPanel labels = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0) };
+   labels.Children.Add(new TextBlock { Text = title, FontSize = 13, FontWeight = FontWeights.SemiBold, Foreground = InkBrush });
+   labels.Children.Add(new TextBlock { Text = subtitle, FontSize = 11.5, Foreground = BodyGrayBrush, TextWrapping = TextWrapping.Wrap });
+   row.Children.Add(labels);
+
+   parent.Children.Add(row);
+   return sw;
+  }
+
+  CheckBox CreatePillSwitch(bool value, string accessibleName) {
+   CheckBox sw = new CheckBox {
+    IsChecked = value,
+    VerticalAlignment = VerticalAlignment.Center,
+    Cursor = Cursors.Hand,
+    Style = CreateBevelPillSwitchStyle()
+   };
+   AutomationProperties.SetName(sw, accessibleName);
+   return sw;
+  }
+
+  CheckBox CreateCheckboxControl(string label, bool value, string accessibleName) {
+   CheckBox check = new CheckBox {
+    Content = label,
+    IsChecked = value,
+    Foreground = InkBrush,
+    FontSize = 12.5,
+    FontWeight = FontWeights.SemiBold,
+    VerticalAlignment = VerticalAlignment.Center,
+    Cursor = Cursors.Hand,
+    Style = CreateBevelCheckboxStyle()
+   };
+   AutomationProperties.SetName(check, accessibleName);
+   return check;
   }
 
   ComboBox CreateInlineComboBox(Grid parent, int column, string label, IEnumerable<string> items, string accessibleName, double labelWidth) {
    Grid cell = new Grid();
    cell.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(labelWidth) });
    cell.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-   cell.Children.Add(new TextBlock { Text = label, Foreground = new SolidColorBrush(Color.FromRgb(31, 32, 38)), VerticalAlignment = VerticalAlignment.Center });
-   ComboBox combo = new ComboBox { ItemsSource = items, SelectedIndex = 0, MinHeight = 26, Style = CreateComboBoxStyle(), ItemContainerStyle = CreateComboBoxItemStyle() };
+   cell.Children.Add(MakeCardLabel(label, new Thickness(0)));
+   ComboBox combo = new ComboBox {
+    ItemsSource = items,
+    SelectedIndex = 0,
+    Height = 30,
+    Style = CreateBevelComboBoxStyle(),
+    ItemContainerStyle = CreateBevelComboBoxItemStyle()
+   };
    AutomationProperties.SetName(combo, accessibleName);
-   Grid.SetColumn(combo, 1); cell.Children.Add(combo);
+   Grid.SetColumn(combo, 1);
+   cell.Children.Add(combo);
    combo.SelectionChanged += (s, e) => RaiseAppearanceChanged();
-   Grid.SetColumn(cell, column); parent.Children.Add(cell);
-   return combo;
-  }
-
-  ComboBox AddComboBox(Panel parent, string label, IEnumerable<string> items, string accessibleName, double labelWidth, bool raiseOnSelectionChanged = true) {
-   Grid row = new Grid { Margin = new Thickness(0, 2, 0, 4) };
-   row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(labelWidth) });
-   row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-   row.Children.Add(new TextBlock { Text = label, Foreground = new SolidColorBrush(Color.FromRgb(31, 32, 38)), VerticalAlignment = VerticalAlignment.Center });
-   ComboBox combo = new ComboBox { ItemsSource = items, SelectedIndex = 0, MinHeight = 26, Style = CreateComboBoxStyle(), ItemContainerStyle = CreateComboBoxItemStyle() };
-   AutomationProperties.SetName(combo, accessibleName); Grid.SetColumn(combo, 1); row.Children.Add(combo); parent.Children.Add(row);
-   if (raiseOnSelectionChanged) combo.SelectionChanged += (s, e) => RaiseAppearanceChanged();
+   Grid.SetColumn(cell, column);
+   parent.Children.Add(cell);
    return combo;
   }
 
   ColorField CreateColorFieldCell(Grid grid, int row, int column, string label, string value, string accessibleName, CheckBox headerCheck) {
-   StackPanel cell = new StackPanel { Margin = new Thickness(0, row == 0 ? 0 : 6, 0, 0) };
+   StackPanel cell = new StackPanel();
    if (headerCheck != null) {
-    StackPanel labelRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 3) };
+    StackPanel labelRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 5) };
     headerCheck.Margin = new Thickness(0, 0, 6, 0);
-    headerCheck.VerticalAlignment = VerticalAlignment.Center;
     labelRow.Children.Add(headerCheck);
     labelRow.Children.Add(new TextBlock {
-     Text = label, Foreground = new SolidColorBrush(Color.FromRgb(88, 91, 101)),
-     FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center
+     Text = label,
+     Foreground = BodyGrayBrush,
+     FontSize = 11.5,
+     VerticalAlignment = VerticalAlignment.Center
     });
     cell.Children.Add(labelRow);
    } else {
     cell.Children.Add(new TextBlock {
-     Text = label, Foreground = new SolidColorBrush(Color.FromRgb(31, 32, 38)),
-     Margin = new Thickness(0, 0, 0, 3)
+     Text = label,
+     Foreground = InkBrush,
+     FontSize = 12.5,
+     FontWeight = FontWeights.SemiBold,
+     Margin = new Thickness(0, 0, 0, 5)
     });
    }
 
@@ -587,16 +1613,36 @@ namespace AMLyrics {
    inputRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
    inputRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
    inputRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-   TextBox box = new TextBox { MinHeight = 26, Padding = new Thickness(6, 3, 6, 3), MaxLength = 9, Style = CreateTextBoxStyle() };
-   var swatch = new Border {
-    Width = 22, Height = 20, Margin = new Thickness(6, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center,
-    BorderBrush = new SolidColorBrush(Color.FromRgb(142, 145, 154)), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(3)
+
+   TextBox box = new TextBox {
+    Height = 28,
+    Padding = new Thickness(8, 3, 8, 3),
+    MaxLength = 9,
+    VerticalContentAlignment = VerticalAlignment.Center,
+    Style = CreateBevelTextBoxStyle()
    };
-   AutomationProperties.SetName(box, accessibleName); Grid.SetColumn(box, 0); inputRow.Children.Add(box);
-   AutomationProperties.SetName(swatch, "当前" + label); Grid.SetColumn(swatch, 1); inputRow.Children.Add(swatch);
-   Button picker = MakeButton("选色", "选择" + label, null);
-   picker.MinHeight = 26; picker.Padding = new Thickness(8, 2, 8, 2); picker.Margin = new Thickness(6, 0, 0, 0);
-   Grid.SetColumn(picker, 2); inputRow.Children.Add(picker);
+   Border swatch = new Border {
+    Width = 22,
+    Height = 22,
+    Margin = new Thickness(6, 0, 0, 0),
+    VerticalAlignment = VerticalAlignment.Center,
+    BorderBrush = SubtleBorderBrush,
+    BorderThickness = new Thickness(1),
+    CornerRadius = new CornerRadius(11)
+   };
+   AutomationProperties.SetName(box, accessibleName);
+   Grid.SetColumn(box, 0);
+   inputRow.Children.Add(box);
+   AutomationProperties.SetName(swatch, "当前" + label);
+   Grid.SetColumn(swatch, 1);
+   inputRow.Children.Add(swatch);
+
+   Button picker = MakeSecondaryPillButton("选色", "选择" + label, null);
+   picker.Height = 28;
+   picker.Padding = new Thickness(10, 0, 10, 0);
+   picker.Margin = new Thickness(6, 0, 0, 0);
+   Grid.SetColumn(picker, 2);
+   inputRow.Children.Add(picker);
    cell.Children.Add(inputRow);
 
    Grid.SetRow(cell, row);
@@ -621,13 +1667,18 @@ namespace AMLyrics {
     SetColor(field, hex, color);
     SyncColorPresetSelection();
     RaiseAppearanceChanged();
-   } else if (finished) field.Box.Text = field.Hex;
+   } else if (finished) {
+    field.Box.Text = field.Hex;
+   }
   }
 
   void PickColor(ColorField field, Button picker) {
    if (colorDialogOpen) return;
-   var source = PresentationSource.FromVisual(picker) as HwndSource;
+   HwndSource source = PresentationSource.FromVisual(picker) as HwndSource;
+   if (source == null && AnchorTarget != null) source = PresentationSource.FromVisual(AnchorTarget) as HwndSource;
+   if (source == null) source = PresentationSource.FromVisual(this) as HwndSource;
    if (source == null || source.Handle == IntPtr.Zero) return;
+
    var owner = new ColorDialogOwner(source.Handle);
    Color current = field.Color;
    var initial = DrawingColor.FromArgb(current.R, current.G, current.B);
@@ -681,6 +1732,42 @@ namespace AMLyrics {
    return null;
   }
 
+  void OnCompatColorPresetChanged() {
+   if (applyingAppearance || syncingColorPreset) return;
+   LyricsColorPreset preset = LyricsColorPresets.FindByName(compatColorPresetCombo.SelectedItem as string);
+   if (preset == null) return;
+   ApplyPresetImmediate(preset);
+  }
+
+  void SyncColorPresetSelection() {
+   string matched = LyricsColorPresets.MatchPresetName(
+    highlightStartColor.Hex,
+    highlightEndColor.Hex,
+    foregroundColor.Hex,
+    strokeColor.Hex);
+   syncingColorPreset = true;
+   try {
+    SelectItem(compatColorPresetCombo, matched);
+    activePresetBadgeText.Text = matched;
+    for (int i = 0; i < presetCards.Count; i++) {
+     PresetCardRef item = presetCards[i];
+     bool isMatch = string.Equals(item.Preset.Name, matched, StringComparison.OrdinalIgnoreCase);
+     item.Card.BorderBrush = isMatch ? CharcoalBrush : Brushes.Transparent;
+     item.Title.FontWeight = isMatch ? FontWeights.SemiBold : FontWeights.Normal;
+     item.ActiveDot.Visibility = isMatch ? Visibility.Visible : Visibility.Collapsed;
+    }
+   } finally {
+    syncingColorPreset = false;
+   }
+  }
+
+  void UpdateStrokeFieldState() {
+   bool enabled = strokeCheckBox.IsChecked == true;
+   strokeColor.Box.IsEnabled = enabled;
+   strokeColor.PickerButton.IsEnabled = enabled;
+   strokeColor.Swatch.Opacity = enabled ? 1.0 : 0.4;
+  }
+
   static void ApplyColor(ColorField field, string value) {
    if (field.Hex == value && field.Box.Text == value) return;
    Color color;
@@ -709,205 +1796,324 @@ namespace AMLyrics {
    return "#" + (hasAlpha ? color.A.ToString("X2") : "") + color.R.ToString("X2") + color.G.ToString("X2") + color.B.ToString("X2");
   }
 
-  CheckBox CreateBareCheckBox(string label, bool value, string accessibleName) {
-   CheckBox check = new CheckBox { Content = label, IsChecked = value, Foreground = new SolidColorBrush(Color.FromRgb(31, 32, 38)), Style = CreateCheckBoxStyle() };
-   AutomationProperties.SetName(check, accessibleName);
-   return check;
+  Button MakePrimaryPillButton(string content, string name, Action action) {
+   Button button = new Button {
+    Content = content,
+    ToolTip = name,
+    Height = 32,
+    Padding = new Thickness(14, 0, 14, 0),
+    FontSize = 12.5,
+    FontWeight = FontWeights.SemiBold,
+    Cursor = Cursors.Hand,
+    Style = CreatePrimaryPillButtonStyle()
+   };
+   AutomationProperties.SetName(button, name);
+   if (action != null) button.Click += (s, e) => action();
+   return button;
   }
 
-  CheckBox AddGridCheckBox(Grid grid, int row, int column, string label, bool value, string accessibleName) {
-   CheckBox check = CreateBareCheckBox(label, value, accessibleName);
-   check.Margin = new Thickness(0, 3, 0, 3);
-   check.Checked += (s, e) => RaiseAppearanceChanged();
-   check.Unchecked += (s, e) => RaiseAppearanceChanged();
-   Grid.SetRow(check, row);
-   Grid.SetColumn(check, column);
-   grid.Children.Add(check);
-   return check;
+  Button MakeSecondaryPillButton(string content, string name, Action action) {
+   Button button = new Button {
+    Content = content,
+    ToolTip = name,
+    Height = 32,
+    Padding = new Thickness(12, 0, 12, 0),
+    FontSize = 12.5,
+    Cursor = Cursors.Hand,
+    Style = CreateSecondaryPillButtonStyle()
+   };
+   AutomationProperties.SetName(button, name);
+   if (action != null) button.Click += (s, e) => action();
+   return button;
   }
 
-  CheckBox AddCheckBox(Panel parent, string label, bool value, string accessibleName) {
-   CheckBox check = CreateBareCheckBox(label, value, accessibleName);
-   check.Margin = new Thickness(0, 3, 0, 3);
-   check.Checked += (s, e) => RaiseAppearanceChanged(); check.Unchecked += (s, e) => RaiseAppearanceChanged();
-   parent.Children.Add(check); return check;
-  }
+  // --- Bevel Control Styles ---
 
-  Button MakeButton(string content, string name, Action action) {
-   Button button = new Button { Content = content, ToolTip = name, Margin = new Thickness(0, 0, 6, 6), Padding = new Thickness(9, 5, 9, 5), MinHeight = 30, Style = CreateButtonStyle() };
-   AutomationProperties.SetName(button, name); if (action != null) button.Click += (s, e) => action(); return button;
-  }
-
-  Style CreateTabItemStyle() {
-   Style style = new Style(typeof(TabItem));
-   style.Setters.Add(new Setter(Control.BackgroundProperty, Brushes.White));
-   style.Setters.Add(new Setter(Control.ForegroundProperty, new SolidColorBrush(Color.FromRgb(31, 32, 38))));
-   style.Setters.Add(new Setter(Control.BorderBrushProperty, new SolidColorBrush(Color.FromRgb(190, 193, 202))));
-   style.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(1)));
-   style.Setters.Add(new Setter(Control.PaddingProperty, new Thickness(10, 6, 10, 6)));
-   Trigger hover = new Trigger { Property = TabItem.IsMouseOverProperty, Value = true };
-   hover.SetValue(Control.BackgroundProperty, new SolidColorBrush(Color.FromRgb(255, 244, 247)));
-   hover.SetValue(Control.BorderBrushProperty, new SolidColorBrush(Color.FromRgb(232, 142, 163)));
-   style.Triggers.Add(hover);
-   Trigger focus = new Trigger { Property = UIElement.IsKeyboardFocusWithinProperty, Value = true };
-   focus.SetValue(Control.BackgroundProperty, new SolidColorBrush(Color.FromRgb(255, 248, 250)));
-   focus.SetValue(Control.BorderBrushProperty, new SolidColorBrush(Color.FromRgb(204, 78, 108)));
-   style.Triggers.Add(focus);
-   Trigger selected = new Trigger { Property = TabItem.IsSelectedProperty, Value = true };
-   selected.SetValue(Control.BackgroundProperty, new SolidColorBrush(Color.FromRgb(255, 235, 241)));
-   selected.SetValue(Control.ForegroundProperty, new SolidColorBrush(Color.FromRgb(125, 42, 67)));
-   selected.SetValue(Control.BorderBrushProperty, new SolidColorBrush(Color.FromRgb(204, 78, 108)));
-   style.Triggers.Add(selected);
-   Trigger disabled = new Trigger { Property = TabItem.IsEnabledProperty, Value = false };
-   disabled.SetValue(Control.ForegroundProperty, new SolidColorBrush(Color.FromRgb(150, 153, 162)));
-   disabled.SetValue(Control.OpacityProperty, 0.58);
-   style.Triggers.Add(disabled);
-   return style;
-  }
-
-  Style CreateComboBoxStyle() {
-   Style style = new Style(typeof(ComboBox));
-   style.Setters.Add(new Setter(Control.BackgroundProperty, Brushes.White));
-   style.Setters.Add(new Setter(Control.ForegroundProperty, new SolidColorBrush(Color.FromRgb(31, 32, 38))));
-   style.Setters.Add(new Setter(Control.BorderBrushProperty, new SolidColorBrush(Color.FromRgb(190, 193, 202))));
-   style.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(1)));
-   style.Setters.Add(new Setter(Control.PaddingProperty, new Thickness(6, 3, 6, 3)));
-   Trigger hover = new Trigger { Property = ComboBox.IsMouseOverProperty, Value = true };
-   hover.SetValue(Control.BackgroundProperty, new SolidColorBrush(Color.FromRgb(255, 248, 250)));
-   hover.SetValue(Control.BorderBrushProperty, new SolidColorBrush(Color.FromRgb(232, 142, 163)));
-   style.Triggers.Add(hover);
-   Trigger focus = new Trigger { Property = UIElement.IsKeyboardFocusWithinProperty, Value = true };
-   focus.SetValue(Control.BackgroundProperty, new SolidColorBrush(Color.FromRgb(255, 248, 250)));
-   focus.SetValue(Control.BorderBrushProperty, new SolidColorBrush(Color.FromRgb(204, 78, 108)));
-   style.Triggers.Add(focus);
-   Trigger open = new Trigger { Property = ComboBox.IsDropDownOpenProperty, Value = true };
-   open.SetValue(Control.BackgroundProperty, new SolidColorBrush(Color.FromRgb(255, 235, 241)));
-   open.SetValue(Control.BorderBrushProperty, new SolidColorBrush(Color.FromRgb(204, 78, 108)));
-   style.Triggers.Add(open);
-   Trigger disabled = new Trigger { Property = ComboBox.IsEnabledProperty, Value = false };
-   disabled.SetValue(Control.BackgroundProperty, new SolidColorBrush(Color.FromRgb(244, 245, 247)));
-   disabled.SetValue(Control.ForegroundProperty, new SolidColorBrush(Color.FromRgb(150, 153, 162)));
-   disabled.SetValue(Control.BorderBrushProperty, new SolidColorBrush(Color.FromRgb(210, 212, 218)));
-   disabled.SetValue(Control.OpacityProperty, 0.78);
-   style.Triggers.Add(disabled);
-   return style;
-  }
-
-  Style CreateComboBoxItemStyle() {
-   Style style = new Style(typeof(ComboBoxItem));
-   style.Setters.Add(new Setter(Control.BackgroundProperty, Brushes.White));
-   style.Setters.Add(new Setter(Control.ForegroundProperty, new SolidColorBrush(Color.FromRgb(31, 32, 38))));
-   style.Setters.Add(new Setter(Control.PaddingProperty, new Thickness(8, 5, 8, 5)));
-   Trigger hover = new Trigger { Property = ComboBoxItem.IsMouseOverProperty, Value = true };
-   hover.SetValue(Control.BackgroundProperty, new SolidColorBrush(Color.FromRgb(255, 244, 247)));
-   hover.SetValue(Control.ForegroundProperty, new SolidColorBrush(Color.FromRgb(125, 42, 67)));
-   style.Triggers.Add(hover);
-   Trigger focus = new Trigger { Property = UIElement.IsKeyboardFocusWithinProperty, Value = true };
-   focus.SetValue(Control.BackgroundProperty, new SolidColorBrush(Color.FromRgb(255, 248, 250)));
-   focus.SetValue(Control.BorderBrushProperty, new SolidColorBrush(Color.FromRgb(204, 78, 108)));
-   style.Triggers.Add(focus);
-   Trigger selected = new Trigger { Property = ComboBoxItem.IsSelectedProperty, Value = true };
-   selected.SetValue(Control.BackgroundProperty, new SolidColorBrush(Color.FromRgb(255, 235, 241)));
-   selected.SetValue(Control.ForegroundProperty, new SolidColorBrush(Color.FromRgb(125, 42, 67)));
-   style.Triggers.Add(selected);
-   Trigger disabled = new Trigger { Property = ComboBoxItem.IsEnabledProperty, Value = false };
-   disabled.SetValue(Control.ForegroundProperty, new SolidColorBrush(Color.FromRgb(150, 153, 162)));
-   disabled.SetValue(Control.OpacityProperty, 0.58);
-   style.Triggers.Add(disabled);
-   return style;
-  }
-
-  Style CreateTextBoxStyle() {
-   Style style = new Style(typeof(TextBox));
-   style.Setters.Add(new Setter(Control.BackgroundProperty, Brushes.White));
-   style.Setters.Add(new Setter(Control.ForegroundProperty, new SolidColorBrush(Color.FromRgb(31, 32, 38))));
-   style.Setters.Add(new Setter(Control.BorderBrushProperty, new SolidColorBrush(Color.FromRgb(190, 193, 202))));
-   style.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(1)));
-   style.Setters.Add(new Setter(TextBoxBase.SelectionBrushProperty, new SolidColorBrush(Color.FromRgb(238, 151, 174))));
-   style.Setters.Add(new Setter(TextBoxBase.SelectionTextBrushProperty, new SolidColorBrush(Color.FromRgb(50, 28, 36))));
-   Trigger hover = new Trigger { Property = TextBox.IsMouseOverProperty, Value = true };
-   hover.SetValue(Control.BackgroundProperty, new SolidColorBrush(Color.FromRgb(255, 248, 250)));
-   hover.SetValue(Control.BorderBrushProperty, new SolidColorBrush(Color.FromRgb(232, 142, 163)));
-   style.Triggers.Add(hover);
-   Trigger focus = new Trigger { Property = UIElement.IsKeyboardFocusWithinProperty, Value = true };
-   focus.SetValue(Control.BackgroundProperty, new SolidColorBrush(Color.FromRgb(255, 248, 250)));
-   focus.SetValue(Control.BorderBrushProperty, new SolidColorBrush(Color.FromRgb(204, 78, 108)));
-   style.Triggers.Add(focus);
-   Trigger selected = new Trigger { Property = TextBoxBase.IsSelectionActiveProperty, Value = true };
-   selected.SetValue(TextBoxBase.SelectionBrushProperty, new SolidColorBrush(Color.FromRgb(204, 78, 108)));
-   selected.SetValue(TextBoxBase.SelectionTextBrushProperty, Brushes.White);
-   style.Triggers.Add(selected);
-   Trigger disabled = new Trigger { Property = TextBox.IsEnabledProperty, Value = false };
-   disabled.SetValue(Control.BackgroundProperty, new SolidColorBrush(Color.FromRgb(244, 245, 247)));
-   disabled.SetValue(Control.ForegroundProperty, new SolidColorBrush(Color.FromRgb(150, 153, 162)));
-   disabled.SetValue(Control.BorderBrushProperty, new SolidColorBrush(Color.FromRgb(210, 212, 218)));
-   disabled.SetValue(Control.OpacityProperty, 0.78);
-   style.Triggers.Add(disabled);
-   return style;
-  }
-
-  Style CreateCheckBoxStyle() {
-   Style style = new Style(typeof(CheckBox));
-   style.Setters.Add(new Setter(Control.BackgroundProperty, Brushes.White));
-   style.Setters.Add(new Setter(Control.ForegroundProperty, new SolidColorBrush(Color.FromRgb(31, 32, 38))));
-   style.Setters.Add(new Setter(Control.BorderBrushProperty, new SolidColorBrush(Color.FromRgb(142, 145, 154))));
-   style.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(1)));
-   Trigger hover = new Trigger { Property = CheckBox.IsMouseOverProperty, Value = true };
-   hover.SetValue(Control.BackgroundProperty, new SolidColorBrush(Color.FromRgb(255, 244, 247)));
-   hover.SetValue(Control.BorderBrushProperty, new SolidColorBrush(Color.FromRgb(232, 142, 163)));
-   style.Triggers.Add(hover);
-   Trigger focus = new Trigger { Property = UIElement.IsKeyboardFocusWithinProperty, Value = true };
-   focus.SetValue(Control.BackgroundProperty, new SolidColorBrush(Color.FromRgb(255, 248, 250)));
-   focus.SetValue(Control.BorderBrushProperty, new SolidColorBrush(Color.FromRgb(204, 78, 108)));
-   style.Triggers.Add(focus);
-   Trigger selected = new Trigger { Property = ToggleButton.IsCheckedProperty, Value = true };
-   selected.SetValue(Control.BackgroundProperty, new SolidColorBrush(Color.FromRgb(204, 78, 108)));
-   selected.SetValue(Control.BorderBrushProperty, new SolidColorBrush(Color.FromRgb(154, 44, 76)));
-   selected.SetValue(Control.ForegroundProperty, new SolidColorBrush(Color.FromRgb(31, 32, 38)));
-   style.Triggers.Add(selected);
-   Trigger disabled = new Trigger { Property = CheckBox.IsEnabledProperty, Value = false };
-   disabled.SetValue(Control.BackgroundProperty, new SolidColorBrush(Color.FromRgb(244, 245, 247)));
-   disabled.SetValue(Control.ForegroundProperty, new SolidColorBrush(Color.FromRgb(150, 153, 162)));
-   disabled.SetValue(Control.BorderBrushProperty, new SolidColorBrush(Color.FromRgb(210, 212, 218)));
-   disabled.SetValue(Control.OpacityProperty, 0.58);
-   style.Triggers.Add(disabled);
-   return style;
-  }
-
-  Style CreateButtonStyle() {
+  static Style CreateCircularCloseButtonStyle() {
    Style style = new Style(typeof(Button));
-   style.Setters.Add(new Setter(Control.BackgroundProperty, new SolidColorBrush(Color.FromRgb(248, 248, 250))));
-   style.Setters.Add(new Setter(Control.ForegroundProperty, new SolidColorBrush(Color.FromRgb(31, 32, 38))));
-   style.Setters.Add(new Setter(Control.BorderBrushProperty, new SolidColorBrush(Color.FromRgb(190, 193, 202))));
-   style.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(1)));
-   Trigger hover = new Trigger { Property = Button.IsMouseOverProperty, Value = true };
-   hover.SetValue(Control.BackgroundProperty, new SolidColorBrush(Color.FromRgb(255, 244, 247)));
-   hover.SetValue(Control.BorderBrushProperty, new SolidColorBrush(Color.FromRgb(232, 142, 163)));
-   style.Triggers.Add(hover);
-   Trigger focus = new Trigger { Property = UIElement.IsKeyboardFocusWithinProperty, Value = true };
-   focus.SetValue(Control.BackgroundProperty, new SolidColorBrush(Color.FromRgb(255, 235, 241)));
-   focus.SetValue(Control.BorderBrushProperty, new SolidColorBrush(Color.FromRgb(204, 78, 108)));
-   style.Triggers.Add(focus);
-   Trigger pressed = new Trigger { Property = ButtonBase.IsPressedProperty, Value = true };
-   pressed.SetValue(Control.BackgroundProperty, new SolidColorBrush(Color.FromRgb(238, 204, 214)));
-   pressed.SetValue(Control.BorderBrushProperty, new SolidColorBrush(Color.FromRgb(154, 44, 76)));
-   style.Triggers.Add(pressed);
-   Trigger disabled = new Trigger { Property = Button.IsEnabledProperty, Value = false };
-   disabled.SetValue(Control.BackgroundProperty, new SolidColorBrush(Color.FromRgb(244, 245, 247)));
-   disabled.SetValue(Control.ForegroundProperty, new SolidColorBrush(Color.FromRgb(150, 153, 162)));
-   disabled.SetValue(Control.BorderBrushProperty, new SolidColorBrush(Color.FromRgb(210, 212, 218)));
-   disabled.SetValue(Control.OpacityProperty, 0.78);
-   style.Triggers.Add(disabled);
+   style.Setters.Add(new Setter(Control.BackgroundProperty, CloudCardBrush));
+   style.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(0)));
+
+   ControlTemplate tpl = new ControlTemplate(typeof(Button));
+   FrameworkElementFactory border = new FrameworkElementFactory(typeof(Border));
+   border.Name = "bd";
+   border.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
+   border.SetValue(Border.CornerRadiusProperty, new CornerRadius(15));
+   FrameworkElementFactory presenter = new FrameworkElementFactory(typeof(ContentPresenter));
+   presenter.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+   presenter.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
+   border.AppendChild(presenter);
+   tpl.VisualTree = border;
+
+   Trigger hover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+   hover.Setters.Add(new Setter(Border.BackgroundProperty, SoftHoverBrush, "bd"));
+   tpl.Triggers.Add(hover);
+
+   style.Setters.Add(new Setter(Control.TemplateProperty, tpl));
    return style;
   }
+
+  static Style CreateSidebarPillStyle() {
+   Style style = new Style(typeof(Button));
+   style.Setters.Add(new Setter(Control.BackgroundProperty, Brushes.Transparent));
+   style.Setters.Add(new Setter(Control.ForegroundProperty, BodyGrayBrush));
+   style.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(0)));
+
+   ControlTemplate tpl = new ControlTemplate(typeof(Button));
+   FrameworkElementFactory border = new FrameworkElementFactory(typeof(Border));
+   border.Name = "pill";
+   border.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
+   border.SetValue(Border.CornerRadiusProperty, new CornerRadius(19));
+   border.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Control.PaddingProperty));
+   FrameworkElementFactory presenter = new FrameworkElementFactory(typeof(ContentPresenter));
+   presenter.SetValue(ContentPresenter.HorizontalAlignmentProperty, new TemplateBindingExtension(Control.HorizontalContentAlignmentProperty));
+   presenter.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
+   border.AppendChild(presenter);
+   tpl.VisualTree = border;
+
+   MultiTrigger hoverInactive = new MultiTrigger();
+   hoverInactive.Conditions.Add(new System.Windows.Condition(UIElement.IsMouseOverProperty, true));
+   hoverInactive.Conditions.Add(new System.Windows.Condition(FrameworkElement.TagProperty, null));
+   hoverInactive.Setters.Add(new Setter(Border.BackgroundProperty, CloudCardBrush, "pill"));
+   tpl.Triggers.Add(hoverInactive);
+
+   style.Setters.Add(new Setter(Control.TemplateProperty, tpl));
+   return style;
+  }
+
+  static Style CreateSegmentPillStyle() {
+   Style style = new Style(typeof(Button));
+   style.Setters.Add(new Setter(Control.BackgroundProperty, Brushes.Transparent));
+   style.Setters.Add(new Setter(Control.ForegroundProperty, BodyGrayBrush));
+   style.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(0)));
+
+   ControlTemplate tpl = new ControlTemplate(typeof(Button));
+   FrameworkElementFactory border = new FrameworkElementFactory(typeof(Border));
+   border.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
+   border.SetValue(Border.CornerRadiusProperty, new CornerRadius(14));
+   FrameworkElementFactory presenter = new FrameworkElementFactory(typeof(ContentPresenter));
+   presenter.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+   presenter.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
+   border.AppendChild(presenter);
+   tpl.VisualTree = border;
+
+   style.Setters.Add(new Setter(Control.TemplateProperty, tpl));
+   return style;
+  }
+
+  static Style CreatePrimaryPillButtonStyle() {
+   Style style = new Style(typeof(Button));
+   style.Setters.Add(new Setter(Control.BackgroundProperty, CharcoalBrush));
+   style.Setters.Add(new Setter(Control.ForegroundProperty, CloudCardBrush));
+   style.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(0)));
+
+   ControlTemplate tpl = new ControlTemplate(typeof(Button));
+   FrameworkElementFactory border = new FrameworkElementFactory(typeof(Border));
+   border.Name = "bd";
+   border.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
+   border.SetValue(Border.CornerRadiusProperty, new CornerRadius(16));
+   border.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Control.PaddingProperty));
+   FrameworkElementFactory presenter = new FrameworkElementFactory(typeof(ContentPresenter));
+   presenter.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+   presenter.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
+   border.AppendChild(presenter);
+   tpl.VisualTree = border;
+
+   Trigger hover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+   hover.Setters.Add(new Setter(Border.BackgroundProperty, CharcoalHoverBrush, "bd"));
+   tpl.Triggers.Add(hover);
+
+   Trigger disabled = new Trigger { Property = UIElement.IsEnabledProperty, Value = false };
+   disabled.Setters.Add(new Setter(UIElement.OpacityProperty, 0.45, "bd"));
+   tpl.Triggers.Add(disabled);
+
+   style.Setters.Add(new Setter(Control.TemplateProperty, tpl));
+   return style;
+  }
+
+  static Style CreateSecondaryPillButtonStyle() {
+   Style style = new Style(typeof(Button));
+   style.Setters.Add(new Setter(Control.BackgroundProperty, PaperWhiteBrush));
+   style.Setters.Add(new Setter(Control.ForegroundProperty, InkBrush));
+   style.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(0)));
+
+   ControlTemplate tpl = new ControlTemplate(typeof(Button));
+   FrameworkElementFactory border = new FrameworkElementFactory(typeof(Border));
+   border.Name = "bd";
+   border.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
+   border.SetValue(Border.CornerRadiusProperty, new CornerRadius(14));
+   border.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Control.PaddingProperty));
+   FrameworkElementFactory presenter = new FrameworkElementFactory(typeof(ContentPresenter));
+   presenter.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+   presenter.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
+   border.AppendChild(presenter);
+   tpl.VisualTree = border;
+
+   Trigger hover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+   hover.Setters.Add(new Setter(Border.BackgroundProperty, SoftHoverBrush, "bd"));
+   tpl.Triggers.Add(hover);
+
+   Trigger disabled = new Trigger { Property = UIElement.IsEnabledProperty, Value = false };
+   disabled.Setters.Add(new Setter(UIElement.OpacityProperty, 0.48, "bd"));
+   tpl.Triggers.Add(disabled);
+
+   style.Setters.Add(new Setter(Control.TemplateProperty, tpl));
+   return style;
+  }
+
+  static Style CreateBevelPillSwitchStyle() {
+   Style style = new Style(typeof(CheckBox));
+   ControlTemplate tpl = new ControlTemplate(typeof(CheckBox));
+
+   FrameworkElementFactory track = new FrameworkElementFactory(typeof(Border));
+   track.Name = "track";
+   track.SetValue(FrameworkElement.WidthProperty, 40.0);
+   track.SetValue(FrameworkElement.HeightProperty, 22.0);
+   track.SetValue(Border.CornerRadiusProperty, new CornerRadius(11));
+   track.SetValue(Border.BackgroundProperty, SwitchOffTrackBrush);
+
+   FrameworkElementFactory thumb = new FrameworkElementFactory(typeof(Border));
+   thumb.Name = "thumb";
+   thumb.SetValue(FrameworkElement.WidthProperty, 16.0);
+   thumb.SetValue(FrameworkElement.HeightProperty, 16.0);
+   thumb.SetValue(Border.CornerRadiusProperty, new CornerRadius(8));
+   thumb.SetValue(Border.BackgroundProperty, PaperWhiteBrush);
+   thumb.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Left);
+   thumb.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+   thumb.SetValue(FrameworkElement.MarginProperty, new Thickness(3, 0, 3, 0));
+   track.AppendChild(thumb);
+
+   tpl.VisualTree = track;
+
+   Trigger checkedTrigger = new Trigger { Property = ToggleButton.IsCheckedProperty, Value = true };
+   checkedTrigger.Setters.Add(new Setter(Border.BackgroundProperty, CharcoalBrush, "track"));
+   checkedTrigger.Setters.Add(new Setter(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Right, "thumb"));
+   tpl.Triggers.Add(checkedTrigger);
+
+   Trigger disabledTrigger = new Trigger { Property = UIElement.IsEnabledProperty, Value = false };
+   disabledTrigger.Setters.Add(new Setter(UIElement.OpacityProperty, 0.5, "track"));
+   tpl.Triggers.Add(disabledTrigger);
+
+   style.Setters.Add(new Setter(Control.TemplateProperty, tpl));
+   return style;
+  }
+
+  static Style CreateBevelCheckboxStyle() {
+   Style style = new Style(typeof(CheckBox));
+   ControlTemplate tpl = new ControlTemplate(typeof(CheckBox));
+
+   FrameworkElementFactory stack = new FrameworkElementFactory(typeof(StackPanel));
+   stack.SetValue(StackPanel.OrientationProperty, Orientation.Horizontal);
+   stack.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+
+   FrameworkElementFactory box = new FrameworkElementFactory(typeof(Border));
+   box.Name = "box";
+   box.SetValue(FrameworkElement.WidthProperty, 16.0);
+   box.SetValue(FrameworkElement.HeightProperty, 16.0);
+   box.SetValue(Border.CornerRadiusProperty, new CornerRadius(5));
+   box.SetValue(Border.BackgroundProperty, PaperWhiteBrush);
+   box.SetValue(Border.BorderBrushProperty, SwitchOffTrackBrush);
+   box.SetValue(Border.BorderThicknessProperty, new Thickness(1.5));
+   box.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+
+   FrameworkElementFactory checkMark = new FrameworkElementFactory(typeof(System.Windows.Shapes.Path));
+   checkMark.Name = "checkMark";
+   checkMark.SetValue(System.Windows.Shapes.Path.DataProperty, Geometry.Parse("M 3,8 L 6.5,11.5 L 12.5,4.5"));
+   checkMark.SetValue(Shape.StrokeProperty, PaperWhiteBrush);
+   checkMark.SetValue(Shape.StrokeThicknessProperty, 1.8);
+   checkMark.SetValue(Shape.StrokeStartLineCapProperty, PenLineCap.Round);
+   checkMark.SetValue(Shape.StrokeEndLineCapProperty, PenLineCap.Round);
+   checkMark.SetValue(UIElement.VisibilityProperty, Visibility.Collapsed);
+   box.AppendChild(checkMark);
+   stack.AppendChild(box);
+
+   FrameworkElementFactory content = new FrameworkElementFactory(typeof(ContentPresenter));
+   content.SetValue(FrameworkElement.MarginProperty, new Thickness(6, 0, 0, 0));
+   content.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+   stack.AppendChild(content);
+
+   tpl.VisualTree = stack;
+
+   Trigger checkedTrigger = new Trigger { Property = ToggleButton.IsCheckedProperty, Value = true };
+   checkedTrigger.Setters.Add(new Setter(Border.BackgroundProperty, CharcoalBrush, "box"));
+   checkedTrigger.Setters.Add(new Setter(Border.BorderBrushProperty, CharcoalBrush, "box"));
+   checkedTrigger.Setters.Add(new Setter(UIElement.VisibilityProperty, Visibility.Visible, "checkMark"));
+   tpl.Triggers.Add(checkedTrigger);
+
+   style.Setters.Add(new Setter(Control.TemplateProperty, tpl));
+   return style;
+  }
+
+  static Style CreateBevelSliderStyle() {
+   Style style = new Style(typeof(Slider));
+   style.Setters.Add(new Setter(Control.ForegroundProperty, MetricBlueBrush));
+   return style;
+  }
+
+  static Style CreateBevelTextBoxStyle() {
+   Style style = new Style(typeof(TextBox));
+   style.Setters.Add(new Setter(Control.BackgroundProperty, PaperWhiteBrush));
+   style.Setters.Add(new Setter(Control.ForegroundProperty, InkBrush));
+   style.Setters.Add(new Setter(Control.BorderBrushProperty, SubtleBorderBrush));
+   style.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(1)));
+   style.Setters.Add(new Setter(TextBoxBase.SelectionBrushProperty, MetricBlueBrush));
+   style.Setters.Add(new Setter(TextBoxBase.SelectionTextBrushProperty, PaperWhiteBrush));
+
+   Trigger focus = new Trigger { Property = UIElement.IsKeyboardFocusWithinProperty, Value = true };
+   focus.Setters.Add(new Setter(Control.BorderBrushProperty, MetricBlueBrush));
+   style.Triggers.Add(focus);
+
+   Trigger disabled = new Trigger { Property = UIElement.IsEnabledProperty, Value = false };
+   disabled.Setters.Add(new Setter(UIElement.OpacityProperty, 0.55));
+   style.Triggers.Add(disabled);
+
+   return style;
+  }
+
+  static Style CreateBevelComboBoxStyle() {
+   Style style = new Style(typeof(ComboBox));
+   style.Setters.Add(new Setter(Control.BackgroundProperty, PaperWhiteBrush));
+   style.Setters.Add(new Setter(Control.ForegroundProperty, InkBrush));
+   style.Setters.Add(new Setter(Control.BorderBrushProperty, SubtleBorderBrush));
+   style.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(1)));
+   style.Setters.Add(new Setter(Control.PaddingProperty, new Thickness(8, 4, 8, 4)));
+   return style;
+  }
+
+  static Style CreateBevelComboBoxItemStyle() {
+   Style style = new Style(typeof(ComboBoxItem));
+   style.Setters.Add(new Setter(Control.BackgroundProperty, PaperWhiteBrush));
+   style.Setters.Add(new Setter(Control.ForegroundProperty, InkBrush));
+   style.Setters.Add(new Setter(Control.PaddingProperty, new Thickness(10, 6, 10, 6)));
+
+   Trigger hover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+   hover.Setters.Add(new Setter(Control.BackgroundProperty, CloudCardBrush));
+   style.Triggers.Add(hover);
+
+   Trigger selected = new Trigger { Property = ComboBoxItem.IsSelectedProperty, Value = true };
+   selected.Setters.Add(new Setter(Control.BackgroundProperty, CharcoalBrush));
+   selected.Setters.Add(new Setter(Control.ForegroundProperty, CloudCardBrush));
+   style.Triggers.Add(selected);
+
+   return style;
+  }
+
   void RaiseAppearanceChanged() {
    if (applyingAppearance) return;
-   var appearanceHandler = AppearanceChanged; if (appearanceHandler != null) appearanceHandler(this, EventArgs.Empty);
+   var appearanceHandler = AppearanceChanged;
+   if (appearanceHandler != null) appearanceHandler(this, EventArgs.Empty);
+   var displayHandler = DisplayChanged;
+   if (displayHandler != null) displayHandler(this, EventArgs.Empty);
   }
-  void RaiseEvent(EventHandler handler) { if (handler != null) handler(this, EventArgs.Empty); }
+
+  void RaiseEvent(EventHandler handler) {
+   if (handler != null) handler(this, EventArgs.Empty);
+  }
+
   static void SelectItem(ComboBox combo, string value) {
    if (combo.Items.Contains(value) && !Equals(combo.SelectedItem, value)) combo.SelectedItem = value;
   }
+
   static bool TryReadColor(string value, out Color color) {
    try {
     object converted = ColorConverter.ConvertFromString(value);
@@ -916,6 +2122,19 @@ namespace AMLyrics {
    color = default(Color);
    return false;
   }
-  static string FormatSliderValue(double value, double maximum) { return maximum <= 2 ? Math.Round(value * 100).ToString("0") + "%" : Math.Round(value).ToString("0"); }
+
+  static string FormatSliderValue(double value, double maximum) {
+   return maximum <= 2 ? Math.Round(value * 100).ToString("0") + "%" : Math.Round(value).ToString("0");
+  }
+
+  static bool IsFinite(double value) {
+   return !double.IsNaN(value) && !double.IsInfinity(value);
+  }
+
+  static SolidColorBrush FreezeBrush(byte r, byte g, byte b) {
+   SolidColorBrush brush = new SolidColorBrush(Color.FromRgb(r, g, b));
+   brush.Freeze();
+   return brush;
+  }
  }
 }

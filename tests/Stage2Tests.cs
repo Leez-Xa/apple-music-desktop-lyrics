@@ -1062,9 +1062,9 @@ class Stage2Tests {
    kLoaded.Preferences.Display.HighlightStartHex == "#FF8FAB" &&
    kLoaded.Preferences.Display.WordFloatEnabled &&
    kLoaded.Preferences.Display.WordGlowEnabled &&
-   kLoaded.Preferences.Display.AnimationFps == 30 &&
+   kLoaded.Preferences.Display.AnimationFps == 60 &&
    kLoaded.Preferences.PreferredSources["AppleMusic|Song|Artist|Album"] == "qq",
-   "PreferencesStore: roundtrip preserves karaoke presets, effects, 30 FPS, and PreferredSources");
+   "PreferencesStore: roundtrip preserves karaoke presets, effects, 30->60 FPS migration, and PreferredSources");
 
   string legacyDefaultPath = Path.Combine(tempRoot, "legacy-default-v1.json");
   File.WriteAllText(legacyDefaultPath, "{\"Version\":1,\"Enabled\":true,\"Width\":760,\"Display\":{\"FontSize\":30,\"ForegroundHex\":\"#FFF7FA\",\"StrokeHex\":\"#0F0F12\"}}", new UTF8Encoding(false));

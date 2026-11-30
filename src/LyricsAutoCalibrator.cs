@@ -57,7 +57,8 @@ namespace AMLyrics {
 
    string trimmedProvider = (providerId ?? "").Trim();
    if (string.Equals(trimmedProvider, "local", StringComparison.OrdinalIgnoreCase) ||
-       string.Equals(trimmedProvider, "amll", StringComparison.OrdinalIgnoreCase)) {
+       string.Equals(trimmedProvider, "amll", StringComparison.OrdinalIgnoreCase) ||
+       string.Equals(trimmedProvider, "apple_cache", StringComparison.OrdinalIgnoreCase)) {
     return null;
    }
 

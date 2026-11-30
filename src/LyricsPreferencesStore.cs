@@ -112,6 +112,7 @@ namespace AMLyrics {
     if (normalized.Display == null) normalized.Display = new LyricsDisplaySettings();
     if (!IsFinite(normalized.Display.FontSize)) normalized.Display.FontSize = 30;
     if (!IsFinite(normalized.Display.BackgroundOpacity)) normalized.Display.BackgroundOpacity = 0;
+    if (!IsFinite(normalized.Display.VerticalHeight)) normalized.Display.VerticalHeight = LyricsDisplaySettings.DefaultVerticalHeight;
     normalized.Normalize();
     PersistedPreferences persisted = ToPersisted(normalized);
     string directory = Path.GetDirectoryName(FilePath);
@@ -152,6 +153,8 @@ namespace AMLyrics {
     Width = LyricsWindowPreferences.DefaultWidth,
     Left = Double.NaN,
     Top = Double.NaN,
+    SettingsWindowLeft = Double.NaN,
+    SettingsWindowTop = Double.NaN,
     ScreenDeviceName = "",
     Display = new LyricsDisplaySettings {
      FontSize = 30,
@@ -166,9 +169,16 @@ namespace AMLyrics {
      AnimateLongLines = true,
      WordFloatEnabled = false,
      WordGlowEnabled = false,
-     AnimationFps = 60,
+     AnimationFps = 120,
      ShowTranslation = false,
      ShowRomanization = false,
+     LineCountMode = LyricsLineCountMode.Double,
+     Orientation = LyricsOrientation.Horizontal,
+     AdaptiveWidthEnabled = true,
+     AutoFadeOnPauseEnabled = true,
+     DuetAlignmentEnabled = true,
+     BackgroundVocalsEnabled = true,
+     VerticalHeight = LyricsDisplaySettings.DefaultVerticalHeight,
      CustomColors = new int[0]
     }
    };
@@ -216,6 +226,8 @@ namespace AMLyrics {
     Locked = preferences.Locked,
     Left = FiniteOrNull(preferences.Left),
     Top = FiniteOrNull(preferences.Top),
+    SettingsWindowLeft = FiniteOrNull(preferences.SettingsWindowLeft),
+    SettingsWindowTop = FiniteOrNull(preferences.SettingsWindowTop),
     ScreenDeviceName = preferences.ScreenDeviceName ?? "",
     Width = FiniteOrDefault(preferences.Width, LyricsWindowPreferences.DefaultWidth),
     TimingOffsets = preferences.TimingOffsets.Count == 0 ? null : preferences.TimingOffsets,
@@ -240,9 +252,16 @@ namespace AMLyrics {
      AnimateLongLines = display.AnimateLongLines,
      WordFloatEnabled = display.WordFloatEnabled,
      WordGlowEnabled = display.WordGlowEnabled,
-     AnimationFps = display.AnimationFps == 30 ? 30 : 60,
+     AnimationFps = display.AnimationFps <= 60 ? 60 : 120,
      ShowTranslation = display.ShowTranslation,
      ShowRomanization = display.ShowRomanization,
+     LineCountMode = display.LineCountMode == LyricsLineCountMode.Single ? "Single" : "Double",
+     Orientation = display.Orientation == LyricsOrientation.Vertical ? "Vertical" : "Horizontal",
+     AdaptiveWidthEnabled = display.AdaptiveWidthEnabled,
+     AutoFadeOnPauseEnabled = display.AutoFadeOnPauseEnabled,
+     DuetAlignmentEnabled = display.DuetAlignmentEnabled,
+     BackgroundVocalsEnabled = display.BackgroundVocalsEnabled,
+     VerticalHeight = FiniteOrDefault(display.VerticalHeight, LyricsDisplaySettings.DefaultVerticalHeight),
      CustomColors = custom.Length > 0 ? custom : null
     }
    };
@@ -290,6 +309,8 @@ namespace AMLyrics {
     Locked = persisted.Locked ?? false,
     Left = persisted.Left.HasValue && IsFinite(persisted.Left.Value) ? persisted.Left.Value : Double.NaN,
     Top = persisted.Top.HasValue && IsFinite(persisted.Top.Value) ? persisted.Top.Value : Double.NaN,
+    SettingsWindowLeft = persisted.SettingsWindowLeft.HasValue && IsFinite(persisted.SettingsWindowLeft.Value) ? persisted.SettingsWindowLeft.Value : Double.NaN,
+    SettingsWindowTop = persisted.SettingsWindowTop.HasValue && IsFinite(persisted.SettingsWindowTop.Value) ? persisted.SettingsWindowTop.Value : Double.NaN,
     ScreenDeviceName = persisted.ScreenDeviceName ?? "",
     Width = FiniteOrDefault(persisted.Width, LyricsWindowPreferences.DefaultWidth),
     TimingOffsets = persisted.TimingOffsets,
@@ -310,14 +331,39 @@ namespace AMLyrics {
      AnimateLongLines = display.AnimateLongLines ?? true,
      WordFloatEnabled = display.WordFloatEnabled ?? false,
      WordGlowEnabled = display.WordGlowEnabled ?? false,
-     AnimationFps = (display.AnimationFps ?? 60) == 30 ? 30 : 60,
+     AnimationFps = (display.AnimationFps.HasValue && display.AnimationFps.Value <= 60) ? 60 : 120,
      ShowTranslation = display.ShowTranslation ?? false,
      ShowRomanization = display.ShowRomanization ?? false,
+     LineCountMode = ParseLineCountMode(display.LineCountMode),
+     Orientation = ParseOrientation(display.Orientation),
+     AdaptiveWidthEnabled = display.AdaptiveWidthEnabled ?? true,
+     AutoFadeOnPauseEnabled = display.AutoFadeOnPauseEnabled ?? true,
+     DuetAlignmentEnabled = display.DuetAlignmentEnabled ?? true,
+     BackgroundVocalsEnabled = display.BackgroundVocalsEnabled ?? true,
+     VerticalHeight = FiniteOrDefault(display.VerticalHeight, LyricsDisplaySettings.DefaultVerticalHeight),
      CustomColors = LyricsDisplaySettings.NormalizeCustomColors(display.CustomColors)
     }
    };
    preferences.Normalize();
    return preferences;
+  }
+
+  static LyricsLineCountMode ParseLineCountMode(string value) {
+   LyricsLineCountMode parsed;
+   if (!String.IsNullOrWhiteSpace(value) && Enum.TryParse<LyricsLineCountMode>(value.Trim(), true, out parsed) &&
+    (parsed == LyricsLineCountMode.Single || parsed == LyricsLineCountMode.Double)) {
+    return parsed;
+   }
+   return LyricsLineCountMode.Double;
+  }
+
+  static LyricsOrientation ParseOrientation(string value) {
+   LyricsOrientation parsed;
+   if (!String.IsNullOrWhiteSpace(value) && Enum.TryParse<LyricsOrientation>(value.Trim(), true, out parsed) &&
+    (parsed == LyricsOrientation.Horizontal || parsed == LyricsOrientation.Vertical)) {
+    return parsed;
+   }
+   return LyricsOrientation.Horizontal;
   }
 
   static double? FiniteOrNull(double value) {
@@ -338,6 +384,8 @@ namespace AMLyrics {
    public bool? Locked { get; set; }
    public double? Left { get; set; }
    public double? Top { get; set; }
+   public double? SettingsWindowLeft { get; set; }
+   public double? SettingsWindowTop { get; set; }
    public string ScreenDeviceName { get; set; }
    public double? Width { get; set; }
    public PersistedDisplaySettings Display { get; set; }
@@ -364,6 +412,13 @@ namespace AMLyrics {
    public int? AnimationFps { get; set; }
    public bool? ShowTranslation { get; set; }
    public bool? ShowRomanization { get; set; }
+   public string LineCountMode { get; set; }
+   public string Orientation { get; set; }
+   public bool? AdaptiveWidthEnabled { get; set; }
+   public bool? AutoFadeOnPauseEnabled { get; set; }
+   public bool? DuetAlignmentEnabled { get; set; }
+   public bool? BackgroundVocalsEnabled { get; set; }
+   public double? VerticalHeight { get; set; }
    public int[] CustomColors { get; set; }
   }
  }

@@ -621,8 +621,41 @@ namespace AMLyrics {
 
    if (xmlDoc.DocumentElement == null) return document;
 
+   XmlElement bodyEl = FindFirstElementByLocalName(xmlDoc.DocumentElement, "body");
+   if (bodyEl != null) {
+    double bodyDur;
+    if (TryParseTtmlTime(GetAttributeValue(bodyEl, "dur"), out bodyDur) && bodyDur > 0) {
+     document.DocumentDurationSeconds = bodyDur;
+    }
+   }
+
+   var declaredAgents = new List<string>();
+   string preferredPrimaryAgent = "";
+   CollectDeclaredAgents(xmlDoc.DocumentElement, declaredAgents, ref preferredPrimaryAgent);
+
+   var replacementElementsByKey = new Dictionary<string, XmlElement>(StringComparer.OrdinalIgnoreCase);
+   var translationTextByKey = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+   var transliterationTextByKey = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+   ParseItunesMetadata(xmlDoc.DocumentElement, replacementElementsByKey, translationTextByKey, transliterationTextByKey);
+
    var pNodes = new List<XmlElement>();
-   CollectParagraphElements(xmlDoc.DocumentElement, pNodes);
+   CollectParagraphElements(bodyEl ?? xmlDoc.DocumentElement, pNodes);
+
+   var allAgents = new List<string>();
+   var allAgentSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+   for (int i = 0; i < declaredAgents.Count; i++) {
+    if (allAgentSet.Add(declaredAgents[i])) allAgents.Add(declaredAgents[i]);
+   }
+   for (int i = 0; i < pNodes.Count; i++) {
+    string pAgent = (GetAttributeValue(pNodes[i], "agent") ?? "").Trim();
+    if (pAgent.Length > 0 && allAgentSet.Add(pAgent)) allAgents.Add(pAgent);
+   }
+
+   string primaryAgentId = preferredPrimaryAgent;
+   if (string.IsNullOrEmpty(primaryAgentId) && allAgents.Count > 0) {
+    primaryAgentId = allAgents[0];
+   }
+   document.HasDuetAgents = allAgents.Count >= 2;
 
    var lines = new List<LyricLine>();
    for (int i = 0; i < pNodes.Count; i++) {
@@ -637,23 +670,89 @@ namespace AMLyrics {
     }
     pEnd = Math.Max(pBegin, pEnd);
 
+    string agentId = (GetAttributeValue(p, "agent") ?? "").Trim();
+    string itunesKey = (GetAttributeValue(p, "key") ?? "").Trim();
+
     var segments = new List<RawTextSegment>();
     var transParts = new List<string>();
     var romParts = new List<string>();
-    CollectParagraphChildren(p, pBegin, pEnd, segments, transParts, romParts);
+    var bgParts = new List<string>();
+    CollectParagraphChildren(p, pBegin, pEnd, segments, transParts, romParts, bgParts);
 
     string lineText;
     List<LyricWord> candidateWords;
     WordLyricsParsers.BuildTrimmedLineAndWords(segments, out lineText, out candidateWords);
+    List<LyricWord> finalWords = WordLyricsParsers.ValidateAndNormalizeWords(lineText, candidateWords);
+
+    XmlElement replacementEl;
+    if (itunesKey.Length > 0 && replacementElementsByKey.TryGetValue(itunesKey, out replacementEl) && replacementEl != null) {
+     var replSegments = new List<RawTextSegment>();
+     var replTransParts = new List<string>();
+     var replRomParts = new List<string>();
+     var replBgParts = new List<string>();
+     CollectParagraphChildren(replacementEl, pBegin, pEnd, replSegments, replTransParts, replRomParts, replBgParts);
+
+     string replText;
+     List<LyricWord> replCandidateWords;
+     WordLyricsParsers.BuildTrimmedLineAndWords(replSegments, out replText, out replCandidateWords);
+     List<LyricWord> replWords = WordLyricsParsers.ValidateAndNormalizeWords(replText, replCandidateWords);
+     if (replText.Length > 0) {
+      if (replWords.Count > 0) {
+       finalWords = replWords;
+      } else if (finalWords.Count > 0 && replText.Length == lineText.Length) {
+       var remapped = new List<LyricWord>(finalWords.Count);
+       for (int w = 0; w < finalWords.Count; w++) {
+        LyricWord origW = finalWords[w];
+        if (origW.StartCharIndex >= 0 && origW.StartCharIndex + origW.Length <= replText.Length) {
+         remapped.Add(new LyricWord(
+          origW.StartSeconds,
+          origW.EndSeconds,
+          replText.Substring(origW.StartCharIndex, origW.Length),
+          origW.StartCharIndex,
+          origW.Length));
+        }
+       }
+       finalWords = WordLyricsParsers.ValidateAndNormalizeWords(replText, remapped);
+      } else {
+       finalWords = new List<LyricWord>();
+      }
+      lineText = replText;
+      if (replBgParts.Count > 0) {
+       bgParts = replBgParts;
+      }
+      document.AppliedSimplifiedReplacement = true;
+     }
+    }
+
     string translation = string.Join(" ", transParts).Trim();
     string romanization = string.Join(" ", romParts).Trim();
+    string backgroundVocals = string.Join(" ", bgParts).Trim();
 
-    if (lineText.Length == 0 && translation.Length == 0 && romanization.Length == 0) {
+    if (translation.Length == 0 && itunesKey.Length > 0) {
+     string metaTrans;
+     if (translationTextByKey.TryGetValue(itunesKey, out metaTrans) && !string.IsNullOrWhiteSpace(metaTrans)) {
+      translation = metaTrans;
+     }
+    }
+    if (romanization.Length == 0 && itunesKey.Length > 0) {
+     string metaRom;
+     if (transliterationTextByKey.TryGetValue(itunesKey, out metaRom) && !string.IsNullOrWhiteSpace(metaRom)) {
+      romanization = metaRom;
+     }
+    }
+
+    if (lineText.Length == 0 && translation.Length == 0 && romanization.Length == 0 && backgroundVocals.Length == 0) {
      continue;
     }
 
     var line = new LyricLine(pBegin, lineText, translation, romanization);
-    line.Words = WordLyricsParsers.ValidateAndNormalizeWords(lineText, candidateWords);
+    line.EndSeconds = pEnd;
+    line.AgentId = agentId;
+    line.IsSecondaryAgent = document.HasDuetAgents &&
+     agentId.Length > 0 &&
+     !string.Equals(agentId, primaryAgentId, StringComparison.OrdinalIgnoreCase);
+    line.BackgroundVocals = backgroundVocals;
+    line.Words = finalWords;
     lines.Add(line);
    }
 
@@ -663,6 +762,194 @@ namespace AMLyrics {
    }
 
    return document;
+  }
+
+  static XmlElement FindFirstElementByLocalName(XmlNode node, string localName) {
+   if (node == null) return null;
+   var el = node as XmlElement;
+   if (el != null && string.Equals(el.LocalName, localName, StringComparison.OrdinalIgnoreCase)) {
+    return el;
+   }
+   for (int i = 0; i < node.ChildNodes.Count; i++) {
+    XmlElement found = FindFirstElementByLocalName(node.ChildNodes[i], localName);
+    if (found != null) return found;
+   }
+   return null;
+  }
+
+  static void CollectDeclaredAgents(XmlNode node, List<string> declaredAgents, ref string preferredPrimaryAgent) {
+   if (node == null) return;
+   var el = node as XmlElement;
+   if (el != null && string.Equals(el.LocalName, "agent", StringComparison.OrdinalIgnoreCase)) {
+    string id = (GetAttributeValue(el, "id") ?? "").Trim();
+    if (id.Length > 0) {
+     bool exists = false;
+     for (int i = 0; i < declaredAgents.Count; i++) {
+      if (string.Equals(declaredAgents[i], id, StringComparison.OrdinalIgnoreCase)) {
+       exists = true;
+       break;
+      }
+     }
+     if (!exists) declaredAgents.Add(id);
+     string agentType = (GetAttributeValue(el, "type") ?? "").Trim();
+     if (string.IsNullOrEmpty(preferredPrimaryAgent) &&
+         (string.IsNullOrEmpty(agentType) || string.Equals(agentType, "person", StringComparison.OrdinalIgnoreCase))) {
+      preferredPrimaryAgent = id;
+     }
+    }
+    return;
+   }
+   for (int i = 0; i < node.ChildNodes.Count; i++) {
+    CollectDeclaredAgents(node.ChildNodes[i], declaredAgents, ref preferredPrimaryAgent);
+   }
+  }
+
+  static int GetSimplifiedReplacementLangRank(string lang) {
+   if (string.IsNullOrWhiteSpace(lang)) return int.MaxValue;
+   string norm = lang.Trim().Replace('_', '-');
+   if (norm.Equals("zh-Hans", StringComparison.OrdinalIgnoreCase) ||
+       norm.StartsWith("zh-Hans-", StringComparison.OrdinalIgnoreCase)) {
+    return 0;
+   }
+   if (norm.Equals("zh-CN", StringComparison.OrdinalIgnoreCase)) return 1;
+   if (norm.Equals("zh-SG", StringComparison.OrdinalIgnoreCase)) return 2;
+   return int.MaxValue;
+  }
+
+  static int GetTranslationLangRank(string lang) {
+   if (string.IsNullOrWhiteSpace(lang)) return 5;
+   string norm = lang.Trim().Replace('_', '-');
+   if (norm.Equals("zh-Hans", StringComparison.OrdinalIgnoreCase) ||
+       norm.StartsWith("zh-Hans-", StringComparison.OrdinalIgnoreCase)) {
+    return 0;
+   }
+   if (norm.Equals("zh-CN", StringComparison.OrdinalIgnoreCase)) return 1;
+   if (norm.Equals("zh-SG", StringComparison.OrdinalIgnoreCase)) return 2;
+   if (norm.Equals("zh", StringComparison.OrdinalIgnoreCase) ||
+       norm.StartsWith("zh-", StringComparison.OrdinalIgnoreCase)) {
+    return 3;
+   }
+   return 4;
+  }
+
+  static void ParseItunesMetadata(
+   XmlElement root,
+   Dictionary<string, XmlElement> replacementElementsByKey,
+   Dictionary<string, string> translationTextByKey,
+   Dictionary<string, string> transliterationTextByKey) {
+
+   XmlElement metaEl = FindFirstElementByLocalName(root, "iTunesMetadata");
+   if (metaEl == null) return;
+
+   var replacementBlocks = new List<KeyValuePair<int, XmlElement>>();
+   var translationBlocks = new List<KeyValuePair<int, XmlElement>>();
+   var transliterationBlocks = new List<XmlElement>();
+
+   for (int i = 0; i < metaEl.ChildNodes.Count; i++) {
+    var child = metaEl.ChildNodes[i] as XmlElement;
+    if (child == null) continue;
+    if (string.Equals(child.LocalName, "translations", StringComparison.OrdinalIgnoreCase)) {
+     for (int j = 0; j < child.ChildNodes.Count; j++) {
+      var tr = child.ChildNodes[j] as XmlElement;
+      if (tr == null || !string.Equals(tr.LocalName, "translation", StringComparison.OrdinalIgnoreCase)) continue;
+      string type = (GetAttributeValue(tr, "type") ?? "").Trim();
+      string lang = (GetAttributeValue(tr, "lang") ?? "").Trim();
+      if (string.Equals(type, "replacement", StringComparison.OrdinalIgnoreCase)) {
+       int rank = GetSimplifiedReplacementLangRank(lang);
+       if (rank < int.MaxValue) {
+        replacementBlocks.Add(new KeyValuePair<int, XmlElement>(rank, tr));
+       }
+      } else {
+       translationBlocks.Add(new KeyValuePair<int, XmlElement>(GetTranslationLangRank(lang), tr));
+      }
+     }
+    } else if (string.Equals(child.LocalName, "transliterations", StringComparison.OrdinalIgnoreCase)) {
+     for (int j = 0; j < child.ChildNodes.Count; j++) {
+      var tl = child.ChildNodes[j] as XmlElement;
+      if (tl == null || !string.Equals(tl.LocalName, "transliteration", StringComparison.OrdinalIgnoreCase)) continue;
+      transliterationBlocks.Add(tl);
+     }
+    }
+   }
+
+   replacementBlocks.Sort((a, b) => a.Key.CompareTo(b.Key));
+   for (int i = 0; i < replacementBlocks.Count; i++) {
+    XmlElement block = replacementBlocks[i].Value;
+    for (int j = 0; j < block.ChildNodes.Count; j++) {
+     var textEl = block.ChildNodes[j] as XmlElement;
+     if (textEl == null || !string.Equals(textEl.LocalName, "text", StringComparison.OrdinalIgnoreCase)) continue;
+     string forKey = (GetAttributeValue(textEl, "for") ?? "").Trim();
+     if (forKey.Length > 0 && !replacementElementsByKey.ContainsKey(forKey)) {
+      replacementElementsByKey[forKey] = textEl;
+     }
+    }
+   }
+
+   translationBlocks.Sort((a, b) => a.Key.CompareTo(b.Key));
+   for (int i = 0; i < translationBlocks.Count; i++) {
+    XmlElement block = translationBlocks[i].Value;
+    for (int j = 0; j < block.ChildNodes.Count; j++) {
+     var textEl = block.ChildNodes[j] as XmlElement;
+     if (textEl == null || !string.Equals(textEl.LocalName, "text", StringComparison.OrdinalIgnoreCase)) continue;
+     string forKey = (GetAttributeValue(textEl, "for") ?? "").Trim();
+     if (forKey.Length == 0 || translationTextByKey.ContainsKey(forKey)) continue;
+     string cleaned = ExtractCleanElementText(textEl, true);
+     if (cleaned.Length > 0) translationTextByKey[forKey] = cleaned;
+    }
+   }
+
+   for (int i = 0; i < transliterationBlocks.Count; i++) {
+    XmlElement block = transliterationBlocks[i];
+    for (int j = 0; j < block.ChildNodes.Count; j++) {
+     var textEl = block.ChildNodes[j] as XmlElement;
+     if (textEl == null || !string.Equals(textEl.LocalName, "text", StringComparison.OrdinalIgnoreCase)) continue;
+     string forKey = (GetAttributeValue(textEl, "for") ?? "").Trim();
+     if (forKey.Length == 0 || transliterationTextByKey.ContainsKey(forKey)) continue;
+     string cleaned = ExtractCleanElementText(textEl, true);
+     if (cleaned.Length > 0) transliterationTextByKey[forKey] = cleaned;
+    }
+   }
+  }
+
+  static string ExtractCleanElementText(XmlNode node, bool skipAuxRoles) {
+   if (node == null) return "";
+   var sb = new StringBuilder();
+   AppendCleanElementText(node, sb, skipAuxRoles);
+   return MultiWhitespaceRegex.Replace(sb.ToString(), " ").Trim();
+  }
+
+  static void AppendCleanElementText(XmlNode node, StringBuilder sb, bool skipAuxRoles) {
+   for (int i = 0; i < node.ChildNodes.Count; i++) {
+    XmlNode child = node.ChildNodes[i];
+    if (child.NodeType == XmlNodeType.Text ||
+        child.NodeType == XmlNodeType.CDATA ||
+        child.NodeType == XmlNodeType.Whitespace ||
+        child.NodeType == XmlNodeType.SignificantWhitespace) {
+     string val = child.Value ?? "";
+     if (val.Length == 0) continue;
+     if (string.IsNullOrWhiteSpace(val)) {
+      if (val.IndexOf('\n') < 0 && val.IndexOf('\r') < 0) sb.Append(val);
+     } else {
+      sb.Append(val);
+     }
+     continue;
+    }
+    var el = child as XmlElement;
+    if (el == null) continue;
+    if (string.Equals(el.LocalName, "br", StringComparison.OrdinalIgnoreCase)) {
+     sb.Append(' ');
+     continue;
+    }
+    if (skipAuxRoles && string.Equals(el.LocalName, "span", StringComparison.OrdinalIgnoreCase)) {
+     string role = GetRoleAttribute(el);
+     if (string.Equals(role, "x-translation", StringComparison.OrdinalIgnoreCase) ||
+         string.Equals(role, "x-roman", StringComparison.OrdinalIgnoreCase) ||
+         string.Equals(role, "x-bg", StringComparison.OrdinalIgnoreCase)) {
+      continue;
+     }
+    }
+    AppendCleanElementText(el, sb, skipAuxRoles);
+   }
   }
 
   static void CollectParagraphElements(XmlNode node, List<XmlElement> pNodes) {
@@ -683,7 +970,8 @@ namespace AMLyrics {
    double parentEnd,
    List<RawTextSegment> segments,
    List<string> transParts,
-   List<string> romParts) {
+   List<string> romParts,
+   List<string> bgParts) {
 
    for (int i = 0; i < parent.ChildNodes.Count; i++) {
     XmlNode child = parent.ChildNodes[i];
@@ -711,7 +999,7 @@ namespace AMLyrics {
      if (string.Equals(el.LocalName, "br", StringComparison.OrdinalIgnoreCase)) {
       segments.Add(new RawTextSegment { Text = " ", IsTimed = false });
      } else {
-      CollectParagraphChildren(el, parentBegin, parentEnd, segments, transParts, romParts);
+      CollectParagraphChildren(el, parentBegin, parentEnd, segments, transParts, romParts, bgParts);
      }
      continue;
     }
@@ -725,6 +1013,11 @@ namespace AMLyrics {
     if (string.Equals(role, "x-roman", StringComparison.OrdinalIgnoreCase)) {
      string r = MultiWhitespaceRegex.Replace(el.InnerText ?? "", " ").Trim();
      if (r.Length > 0) romParts.Add(r);
+     continue;
+    }
+    if (string.Equals(role, "x-bg", StringComparison.OrdinalIgnoreCase)) {
+     string bg = ExtractCleanElementText(el, true);
+     if (bg.Length > 0) bgParts.Add(bg);
      continue;
     }
 
@@ -743,7 +1036,7 @@ namespace AMLyrics {
     if (HasChildSpan(el)) {
      double childBegin = hasBegin ? wStart : parentBegin;
      double childEnd = hasBegin ? wEnd : parentEnd;
-     CollectParagraphChildren(el, childBegin, childEnd, segments, transParts, romParts);
+     CollectParagraphChildren(el, childBegin, childEnd, segments, transParts, romParts, bgParts);
     } else {
      string text = MultiWhitespaceRegex.Replace(el.InnerText ?? "", " ");
      if (text.Length == 0) continue;

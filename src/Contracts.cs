@@ -37,9 +37,13 @@ namespace AMLyrics {
  }
  public sealed class LyricLine {
   public double TimestampSeconds;
+  public double EndSeconds;
   public string Text;
   public string Translation = "";
   public string Romanization = "";
+  public string AgentId = "";
+  public bool IsSecondaryAgent;
+  public string BackgroundVocals = "";
   public List<LyricWord> Words = new List<LyricWord>();
   public bool HasWordTiming { get { return Words != null && Words.Count > 0; } }
   public LyricLine(double seconds, string text) { TimestampSeconds = seconds; Text = text ?? ""; }
@@ -55,6 +59,10 @@ namespace AMLyrics {
     text != null ? text : Text,
     translation != null ? translation : Translation,
     romanization != null ? romanization : Romanization);
+   copy.EndSeconds = EndSeconds;
+   copy.AgentId = AgentId ?? "";
+   copy.IsSecondaryAgent = IsSecondaryAgent;
+   copy.BackgroundVocals = BackgroundVocals ?? "";
    IList<LyricWord> sourceWords = words != null ? words : (IList<LyricWord>)Words;
    if (sourceWords != null) {
     for (int i = 0; i < sourceWords.Count; i++) {
@@ -69,6 +77,11 @@ namespace AMLyrics {
   public string Source = "";
   public string ProviderId = "";
   public bool IsSynchronized;
+  public bool HasDuetAgents;
+  public bool IsNativeAppleCache;
+  public bool AppliedSimplifiedReplacement;
+  public bool RetimedFromNative;
+  public double DocumentDurationSeconds;
   public bool IsWordSynchronized {
    get {
     if (!IsSynchronized || Lines == null) return false;

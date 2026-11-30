@@ -12,8 +12,10 @@ namespace AMLyrics {
   readonly string script;
   readonly ProcessJobGuard jobGuard = new ProcessJobGuard();
   Process worker;
+  StreamWriter workerInput;
   MediaSample latest = new MediaSample();
   DateTime started;
+  DateTime lastCommandAtUtc = DateTime.MinValue;
   bool polling;
   bool disposed;
 
@@ -62,7 +64,7 @@ namespace AMLyrics {
     process.StartInfo = new ProcessStartInfo {
      FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"WindowsPowerShell\v1.0\powershell.exe"),
      Arguments = "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + script + "\" -ParentProcessId " + Process.GetCurrentProcess().Id,
-     UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+     UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
      StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
     };
     process.OutputDataReceived += (s,e) => { if (e.Data != null) Accept(process, e.Data); };
@@ -73,9 +75,12 @@ namespace AMLyrics {
     };
     worker = process;
     process.Start();
+    workerInput = new StreamWriter(process.StandardInput.BaseStream, new UTF8Encoding(false)) { AutoFlush = true };
     jobGuard.TryAssign(process);
     process.BeginOutputReadLine(); process.BeginErrorReadLine();
    } catch (Exception ex) {
+    var failedInput = workerInput; workerInput = null;
+    if (failedInput != null) { try { failedInput.Dispose(); } catch {} }
     var failed = worker; worker = null;
     if (failed != null) failed.Dispose();
     latest = new MediaSample { Status = "Error", Message = "无法启动媒体读取：" + ex.Message };
@@ -98,6 +103,10 @@ namespace AMLyrics {
       timelineUpdated = DateTime.MinValue;
      }
      sample.TimelineUpdatedUtc = timelineUpdated;
+     sample.PlaybackStatus = Text(data,"PlaybackStatus");
+     sample.CanPlayPause = Flag(data,"CanPlayPause");
+     sample.CanPrevious = Flag(data,"CanPrevious");
+     sample.CanNext = Flag(data,"CanNext");
      double positionSeconds = Number(data,"PositionSeconds");
      sample.RawPositionSeconds = data.ContainsKey("RawPositionSeconds") ? Number(data,"RawPositionSeconds") : positionSeconds;
      string appId = Text(data,"SourceAppId");
@@ -109,6 +118,7 @@ namespace AMLyrics {
      };
      if (!sample.Track.IsAppleMusic || string.IsNullOrWhiteSpace(sample.Track.Title)) {
       sample.Track = null; sample.Status = "Waiting"; sample.Message = "等待 Apple Music 播放歌曲";
+      sample.PlaybackStatus = ""; sample.CanPlayPause = false; sample.CanPrevious = false; sample.CanNext = false;
      }
     }
     lock (gate) if (!disposed && polling && worker == process) latest = sample;
@@ -125,10 +135,38 @@ namespace AMLyrics {
     return latest;
    }
   }
+  public bool SendMediaCommand(string command) {
+   if (string.IsNullOrWhiteSpace(command)) return false;
+   string normalized = command.Trim().ToLowerInvariant();
+   if (normalized == "previous") normalized = "prev";
+   else if (normalized == "playpause") normalized = "toggle";
+   if (normalized != "prev" && normalized != "toggle" && normalized != "next") return false;
+
+   lock (gate) {
+    if (disposed || !polling || worker == null || workerInput == null || HasExitedSafe(worker)) return false;
+    if (latest == null || latest.Status != "Connected" || latest.Track == null || !latest.Track.IsAppleMusic) return false;
+    if (normalized == "toggle" && !latest.CanPlayPause) return false;
+    if (normalized == "prev" && !latest.CanPrevious) return false;
+    if (normalized == "next" && !latest.CanNext) return false;
+
+    DateTime now = DateTime.UtcNow;
+    if ((now - lastCommandAtUtc).TotalMilliseconds < 250.0) return false;
+    try {
+     workerInput.WriteLine(normalized);
+     lastCommandAtUtc = now;
+     return true;
+    } catch {
+     return false;
+    }
+   }
+  }
+
   static bool HasExitedSafe(Process process) {
    try { return process.HasExited; } catch { return true; }
   }
   void Stop() {
+   var input = workerInput; workerInput = null;
+   if (input != null) { try { input.Dispose(); } catch {} }
    var process = worker; worker = null;
    if (process == null) return;
    try { if (!process.HasExited) process.Kill(); } catch (InvalidOperationException) {} catch (System.ComponentModel.Win32Exception) {}
