@@ -1,26 +1,60 @@
-﻿# Apple Music 桌面歌词
+﻿<div align="center">
 
-Windows 上的 Apple Music 桌面歌词工具。播放歌曲时从 QQ 音乐、网易云音乐和 [LRCLIB](https://lrclib.net/) 多源匹配同步歌词（同桌面展开歌词面板时还可自动只读融合 Apple Music 官方翻译），在桌面透明置顶显示；也可导入本地歌词。
+# Apple Music Desktop Lyrics
 
-## 快速开始
+Windows 上的轻量级 Apple Music 桌面歌词工具
 
-1. 确保已安装 Windows 版 Apple Music 和 .NET Framework 4.8。
-2. 获取本仓库的源码后，首次可在项目目录运行一次 `.\scripts\Build.ps1` 完成构建并生成根目录 `Start.exe`；此后日常直接双击 **`Start.exe`** 即可**无命令行黑框**静默重启到最新构建（若已有旧版歌词正在运行，会自动先优雅关闭再重启，并保留待命守望）。
-3. 手动启动后歌词浮层会直接显示。播放歌曲后自动匹配歌词；若手动隐藏了浮层，可用 `Ctrl+Alt+L` 或托盘菜单恢复。将鼠标移入歌词浮层可打开设置。
-4. 可选启用随 Apple Music 自动待命与启停：运行 `.\scripts\StartStandby.ps1`，或通过 `.\scripts\ManageStandby.ps1 -Action Status / PreviewInstall / Install` 管理开机待命。
+![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20(x64)-0078D6?style=flat-square)
+![.NET](https://img.shields.io/badge/.NET%20Framework-4.8-512BD4?style=flat-square)
 
-## 功能
+</div>
 
-- **透明置顶两/三轨歌词**：默认显示当前句与下一句；可在「设置 → 歌词」开启「显示翻译」「显示音译」动态切换双轨或紧凑三轨，超长歌词保持字号横向平滑滚动。
-- **拖动、贴顶与穿透锁定**：解锁时支持拖动、贴顶与左右调整宽度；锁定时主浮层真正鼠标穿透，悬停外侧可点「解锁」，也可通过托盘菜单或 `Ctrl+Alt+Shift+L` 解锁。
-- **自定义调色盘与逐曲校时/换源**：内置 WPF 调色盘，支持字体色/描边色分别选色、HEX/RGB 联动、16 格自定义颜色持久化（打开默认选中首个空槽、支持自主点选带黑框高亮与清除）；支持 QQ 音乐、网易云音乐与 LRCLIB 多源切换，并可逐一浏览 LRCLIB 排名前 3 的版本、记忆选择；支持按每首歌独立微调进度（±15 秒，0.1s/0.5s 步进）与位置/字号记忆。
-- **多显示器与自动恢复**：记住浮层所在的显示器及位置，副屏和负坐标布局可正确恢复；显示器断开或分辨率变化时会拉回可用工作区。无匹配结果时会自动重试，重试会绕过短时无结果缓存。
-- **本地备用与多格式**：支持导入本地 LRC/YRC/QRC/TTML/TXT（文本格式建议 UTF-8）；无时间戳文本仅预览前两行，不假装同步。
+Apple Music Desktop Lyrics 是一个基于原生 WPF 编写的 Windows 桌面歌词工具，独立于 Apple Music 客户端运行，支持五源并发匹配逐字歌词、原生歌词翻译融合与真鼠标穿透锁定，无需安装任何第三方运行库。
 
-## 隐私与限制
+## 特性
 
-歌词匹配会向 QQ 音乐、网易云音乐和 LRCLIB 发送歌曲检索信息（如歌名、歌手；LRCLIB 还包含专辑和时长），不发送音频、账号或令牌。本工具独立于 Apple Music 运行，不修改客户端配置，也没有客户端内置开关；跨虚拟桌面隐藏 Apple Music 时暂无法直读其 XAML 歌词子树。
+- **五源并发匹配**：同时检索 AMLL 逐字库、酷狗音乐、QQ 音乐、网易云音乐与 LRCLIB，快源优先返回，支持换源、LRCLIB 多版本循环及偏好记忆。
+- **逐字卡拉 OK 渲染**：双色渐变扫光、矢量描边与阴影、可选逐字微上浮与辉光、60 / 30 FPS 帧率切换，内置 7 套配色方案及自定义调色盘。
+- **动态两 / 三轨与原生融合**：支持按需显示翻译与音译；同桌面展开 Apple Music 歌词面板时，可只读融合官方翻译并自动辅助校时。
+- **稳态同步与逐曲校时**：采用单调时钟抑制播放时间抖动，支持按「歌曲 + 歌词源」独立微调偏移（±15 秒，0.1s / 0.5s 步进）。
+- **无干扰交互与多屏支持**：仅驻留系统托盘（不占任务栏与 `Alt+Tab`），支持四边调节宽高与字号、真鼠标穿透锁定，以及多显示器与负坐标位置恢复。
+- **本地备用与随端待命**：支持导入 `LRC / YRC / QRC / KRC / TTML / TXT` 本地歌词；可选轻量守望进程，随 Apple Music 自动启停。
+
+## 使用方法
+
+**系统要求**：Windows 10 / 11 (x64)、Windows 版 Apple Music、.NET Framework 4.8（系统内置）。
+
+1. 克隆或下载仓库源码后，运行构建脚本（零外部依赖，调用系统自带 `csc.exe`）：
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\scripts\Build.ps1
+   ```
+2. 双击根目录生成的 `Start.exe` 即可静默启动（若已有旧实例运行会自动平滑重启到最新版）。
+3. 如需随 Apple Music 自动待命与启停，可运行：
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\scripts\ManageStandby.ps1 -Action Install
+   ```
+
+### 快捷键
+
+- `Ctrl + Alt + L`：显示 / 恢复歌词浮层（全局）
+- `Ctrl + Alt + Shift + L`：锁定 / 解锁鼠标穿透（全局）
+- `Ctrl + O`：导入本地歌词
+- `Ctrl + +` / `Ctrl + -`：放大 / 缩小字号
+- `Ctrl + H` / `Esc`：关闭设置或隐藏浮层
+
+## 测试
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\Test.ps1
+powershell -ExecutionPolicy Bypass -File .\scripts\TestOnline.ps1
+```
+
+## 说明与限制
+
+- 歌词匹配仅向 AMLL（GitHub 公开库）、酷狗、QQ 音乐、网易云与 [LRCLIB](https://lrclib.net/) 发送歌名、歌手等检索信息，不发送音频、Apple 账号或登录令牌。
+- 本工具独立运行，不修改 Apple Music 客户端文件、注册表或系统配置，也没有客户端内置开关。
+- 当 Apple Music 位于其他虚拟桌面时，受系统限制暂无法直读其原生歌词面板。
 
 ## 文档
 
-- [完整使用与构建说明](docs/README.md) · [界面与架构设计](DESIGN.md)
+- [使用与构建说明](docs/README.md)
