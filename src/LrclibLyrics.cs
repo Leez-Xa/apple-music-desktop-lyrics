@@ -120,6 +120,8 @@ namespace AMLyrics {
   }
   sealed class CandidateEntry {
    public LrclibRecord Record;
+   public int MatchTier;
+   public bool ExactTitle;
    public bool IsSynced;
    public bool IsWordSynced;
    public int TimedLines;
@@ -129,16 +131,14 @@ namespace AMLyrics {
   public static List<LrclibRecord> SelectCandidates(IEnumerable<LrclibRecord> candidates, LyricsMetadata metadata) {
    var result = new List<LrclibRecord>();
    if (candidates == null || metadata == null) return result;
-   string targetTitle = LyricsMetadata.Normalize(metadata.Title);
-   string targetArtist = LyricsMetadata.NormalizeArtist(metadata.Artist);
    string targetAlbum = LyricsMetadata.Normalize(metadata.Album);
    var entries = new List<CandidateEntry>();
    foreach (var r in candidates) {
     if (r == null || r.instrumental ||
-     LyricsMetadata.Normalize(r.trackName) != targetTitle ||
-     LyricsMetadata.NormalizeArtist(r.artistName) != targetArtist ||
-     metadata.Duration <= 0 || double.IsNaN(r.duration) || Math.Abs(r.duration - metadata.Duration) > 3 ||
      (string.IsNullOrWhiteSpace(r.syncedLyrics) && string.IsNullOrWhiteSpace(r.plainLyrics))) continue;
+    bool exactTitle;
+    int matchTier;
+    if (!OnlineMatchScorer.IsTrackMatch(r.trackName, r.artistName, r.duration, metadata, false, out exactTitle, out matchTier)) continue;
     string raw = !string.IsNullOrWhiteSpace(r.syncedLyrics) ? r.syncedLyrics : (r.plainLyrics ?? "");
     var parsed = LrcParser.Parse(raw, "");
     if (parsed == null || parsed.Lines == null || parsed.Lines.Count == 0) continue;
@@ -146,6 +146,8 @@ namespace AMLyrics {
     bool isWordSynced = isSynced && parsed.IsWordSynchronized;
     entries.Add(new CandidateEntry {
      Record = r,
+     MatchTier = matchTier,
+     ExactTitle = exactTitle,
      IsSynced = isSynced,
      IsWordSynced = isWordSynced,
      TimedLines = isSynced ? parsed.Lines.Count : 0,
@@ -153,12 +155,18 @@ namespace AMLyrics {
      Fingerprint = BuildLyricsFingerprint(parsed)
     });
    }
+   bool hasTier1 = entries.Any(e => e.MatchTier == 1);
+   if (hasTier1) {
+    entries = entries.Where(e => e.MatchTier == 1).ToList();
+   }
    int bestSyncedLines = entries.Where(e => e.IsSynced).Select(e => e.TimedLines).DefaultIfEmpty(0).Max();
    int minSyncedLines = bestSyncedLines >= 8 ? Math.Max(4, bestSyncedLines / 4) : 1;
    var ordered = entries
     .Where(e => bestSyncedLines > 0 ? (e.IsSynced && e.TimedLines >= minSyncedLines) : true)
-    .OrderByDescending(e => e.IsSynced)
+    .OrderBy(e => e.MatchTier)
+    .ThenByDescending(e => e.IsSynced)
     .ThenByDescending(e => e.IsWordSynced)
+    .ThenByDescending(e => e.ExactTitle)
     .ThenByDescending(e => metadata.Album.Length > 0 && LyricsMetadata.Normalize(e.Record.albumName) == targetAlbum)
     .ThenBy(e => Math.Abs(e.Record.duration - metadata.Duration))
     .ThenByDescending(e => e.TimedLines)

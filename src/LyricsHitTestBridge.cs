@@ -9,6 +9,8 @@ namespace AMLyrics {
   const int HtTransparent = -1;
   const int GwlExStyle = -20;
   const int WsExTransparent = 0x00000020;
+  const int WsExToolWindow = 0x00000080;
+  const int WsExAppWindow = 0x00040000;
   readonly Window window;
   HwndSource source;
   bool clickThrough;
@@ -44,6 +46,8 @@ namespace AMLyrics {
   void ApplyNativeStyle() {
    if (source == null) return;
    int style = GetWindowLong(source.Handle, GwlExStyle);
+   style |= WsExToolWindow;
+   style &= ~WsExAppWindow;
    if (clickThrough) style |= WsExTransparent; else style &= ~WsExTransparent;
    SetWindowLong(source.Handle, GwlExStyle, style);
   }

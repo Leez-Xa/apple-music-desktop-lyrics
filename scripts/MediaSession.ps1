@@ -24,6 +24,7 @@ $cachedSource = ''
 $metadataReadAt = [DateTime]::MinValue
 $previousPosition = 0.0
 $previousDuration = 0.0
+$previousTrackSig = ''
 $owner = $null
 if ($ParentProcessId -gt 0) { $owner = [Diagnostics.Process]::GetProcessById($ParentProcessId) }
 while ($true) {
@@ -37,6 +38,7 @@ while ($true) {
         $session = $apple | Where-Object { $_.GetPlaybackInfo().PlaybackStatus.ToString() -eq 'Playing' } | Select-Object -First 1
         if ($null -eq $session) { $session = $apple | Select-Object -First 1 }
         if ($null -eq $session) {
+            $previousTrackSig = ''
             $result = @{ Status = 'Waiting'; Message = '等待 Apple Music'; Sources = @($sessions | ForEach-Object { $_.SourceAppUserModelId }) }
         } else {
             $earlyTimeline = $session.GetTimelineProperties()
@@ -49,23 +51,28 @@ while ($true) {
                 $metadataReadAt = [DateTime]::UtcNow
             }
             $properties = $cachedProperties
+            $trackSig = ([string]$properties.Title) + "`0" + ([string]$properties.Artist)
             $playback = $session.GetPlaybackInfo()
             $timeline = $session.GetTimelineProperties()
+            if ($previousTrackSig -ne '' -and $trackSig -ne $previousTrackSig) {
+                $timeline = $session.GetTimelineProperties()
+            }
+            $previousTrackSig = $trackSig
             $now = [DateTimeOffset]::UtcNow
             $age = ($now - $timeline.LastUpdatedTime).TotalSeconds
             $duration = [double]$timeline.EndTime.TotalSeconds
-            $position = [double]$timeline.Position.TotalSeconds
-            $previousPosition = $position
+            $rawPosition = [double]$timeline.Position.TotalSeconds
+            $previousPosition = $rawPosition
             $previousDuration = $duration
             $playing = $playback.PlaybackStatus.ToString() -eq 'Playing'
             $rate = 1.0
             if ($null -ne $playback.PlaybackRate) { $rate = [double]$playback.PlaybackRate }
-            $reliable = $duration -gt 0 -and $position -ge 0 -and $position -le ($duration + 1) -and $age -ge -1 -and $timeline.LastUpdatedTime.Year -gt 2000
-            $position = Get-PlaybackPosition $position $duration $age $playing $rate $reliable
+            $reliable = $duration -gt 0 -and $rawPosition -ge 0 -and $rawPosition -le ($duration + 1) -and $age -ge -1 -and $timeline.LastUpdatedTime.Year -gt 2000
+            $position = Get-PlaybackPosition $rawPosition $duration $age $playing $rate $reliable
             $result = @{
                 Status = 'Connected'; SourceAppId = $session.SourceAppUserModelId
                 Title = $properties.Title; Artist = $properties.Artist; Album = $properties.AlbumTitle
-                IsPlaying = $playing; PlaybackRate = $rate; PositionSeconds = $position
+                IsPlaying = $playing; PlaybackRate = $rate; PositionSeconds = $position; RawPositionSeconds = $rawPosition
                 DurationSeconds = $duration; TimelineReliable = $reliable
                 TimelineUpdatedUtc = $timeline.LastUpdatedTime.ToString('o'); CapturedAtUtc = $now.ToString('o')
                 PlaybackStatus = $playback.PlaybackStatus.ToString(); Sources = @($sessions | ForEach-Object { $_.SourceAppUserModelId })
@@ -76,7 +83,8 @@ while ($true) {
         [Console]::WriteLine((@{ Status = 'Error'; Message = $_.Exception.Message } | ConvertTo-Json -Compress))
         $manager = $null
         $cachedProperties = $null
+        $previousTrackSig = ''
     }
     if ($Once) { break }
-    Start-Sleep -Milliseconds 150
+    Start-Sleep -Milliseconds 100
 }

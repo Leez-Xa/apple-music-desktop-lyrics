@@ -107,3 +107,8 @@ For an Apple Music listener who keeps another application in the foreground. Kee
   - 在线词源升级为 **QQ 音乐 / 网易云音乐 / LRCLIB** 三源并发检索与「每源 1 最优版」聚合切换（逐字优先，按钮展示 `换一版歌词（1/3）` 或真实命中数，按曲记忆 `PreferredSources`）；同文字原生 UIA 融合保留 `Words`，跨文字韩文替换原文时清空 `Words` 诚实退回逐行高亮。
   - 第一轨原文支持双色水平线性渐变柔边扫光（`FeatherWidth = clamp(FontSize * 0.22, 4.5, 14.0)`），内置 7 套霓虹/马卡龙/流媒体/纯白预设（默认 `霓虹流光`）及「自定义」联动；提供可选「逐字微上浮」「已唱霓虹辉光」与「动效帧率（60 FPS / 30 FPS）」切换，超长逐字句以当前唱字为中心平滑跟随，副轨保持静态半透明底色，无逐字轴或暂停时诚实静态/冻结。
   - 设置面板取消固定 `472` 高度限制改为自适应高度（宽度 `476 DIP`，零 `ScrollViewer`、零裁切），「显示」页采用字号/排版、配色方案 + 2×2 四色网格（`[✓] 文字描边` 与描边颜色禁用联动）、动效与帧率 2×2 双列三大视觉分区。
+- **Stage 3 高精度同步引擎、五源扩容与任务栏隐藏/专属托盘图标（2026-11-30 完成）**：
+  - 底层引入 `Stopwatch` 单调主时钟与 PLL 抖动滤波（`PlaybackClock`）及 `MediaSession.ps1` 100ms 轮询与切歌防窜帧，根治 SMTC 抖动导致的歌词快跳/慢字；支持同桌面展开 Apple Music 原生歌词时的机会式 UIA 自动打点校时（`LyricsAutoCalibrator`）。
+  - 偏移按「歌曲 + 词源」独立持久化至 `work/state/settings.json`（`amll` 默认 `0.0s` 基准，第三方词源保持 `1.5s` 基准），同步页保持简洁的 `±0.1s / ±0.5s / 恢复默认`。
+  - 在线词源扩容至 5 源并发聚合（`AMLL 逐字库 > 酷狗 KRC > QQ 音乐 > 网易云音乐 > LRCLIB`），采用 Fast-First 竞速优先返回 + 后台静默补全 + AMLL 索引后台预热与单源候选并发拉取，显著降低切歌加载延迟；修复 QQ `musicu.fcg` 与网易云 `cloudsearch/pc` 实网搜索，升级均衡分级匹配（简繁统一、多歌手/`feat.` 集合匹配、版本后缀剥离、`3s -> 6s` 两级时长容差），本地导入同步支持 `.krc`。
+  - 打开歌词时主窗口隐藏任务栏按钮与 Alt+Tab 残留（`ShowInTaskbar = false` + `WS_EX_TOOLWINDOW`），仅在系统托盘（展开的状态栏）显示自定义苹果原生风格多尺寸专属 `.ico` 图标，并同步嵌入 `AppleMusicLyrics.exe` 与 `Start.exe`。

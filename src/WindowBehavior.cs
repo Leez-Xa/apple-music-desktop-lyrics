@@ -15,7 +15,7 @@ namespace AMLyrics {
    var sample = media.Read();
    if (sample.Track == null || !PlaybackMath.IsFresh(sample, DateTime.UtcNow)) return;
    string key = sample.Track.Key;
-   var dialog = new OpenFileDialog { Title = "为当前歌曲选择歌词（UTF-8 LRC / YRC / QRC / TTML / TXT）", Filter = "歌词文件 (*.lrc;*.yrc;*.qrc;*.ttml;*.txt)|*.lrc;*.yrc;*.qrc;*.ttml;*.txt|所有文件 (*.*)|*.*", CheckFileExists = true, Multiselect = false };
+   var dialog = new OpenFileDialog { Title = "为当前歌曲选择歌词（UTF-8 LRC / YRC / QRC / KRC / TTML / TXT）", Filter = "歌词文件 (*.lrc;*.yrc;*.qrc;*.krc;*.ttml;*.txt)|*.lrc;*.yrc;*.qrc;*.krc;*.ttml;*.txt|所有文件 (*.*)|*.*", CheckFileExists = true, Multiselect = false };
    importing = true;
    try {
     if (dialog.ShowDialog(this) != true) return;
@@ -37,9 +37,17 @@ namespace AMLyrics {
   void ChangeTiming(double delta, bool reset) {
    var sample = media.Read();
    if (sample.Track == null || !PlaybackMath.IsFresh(sample, DateTime.UtcNow)) return;
-   if (reset) timing.Reset(sample.Track.Key); else timing.Adjust(sample.Track.Key, delta);
+   string pid = currentProviderId ?? "";
+   if (reset) timing.Reset(sample.Track.Key, pid); else timing.Adjust(sample.Track.Key, pid, delta);
+   autoCalibrator.Reset(sample.Track.Key, pid);
    SavePreferences();
    Refresh();
+  }
+  static string FormatOffsetSeconds(double value) {
+   double abs = Math.Abs(value);
+   double rounded1 = Math.Round(abs, 1);
+   if (Math.Abs(abs - rounded1) < 0.005) return rounded1.ToString("0.0");
+   return abs.ToString("0.00");
   }
   void RetryLyrics() {
    var sample = media.Read();
@@ -148,7 +156,7 @@ namespace AMLyrics {
    bool fresh = PlaybackMath.IsFresh(sample, DateTime.UtcNow);
    currentTimingLabel = "默认";
    if (!fresh || sample.Status != "Connected" || sample.Track == null) {
-    if (selectedKey.Length > 0) { selectedKey = ""; lyrics.Clear(); if (nativeLyrics != null) nativeLyrics.OnTrackChanged(""); }
+    if (selectedKey.Length > 0) { selectedKey = ""; lyrics.Clear(); playbackClock.Reset(); autoCalibrator.Reset("", ""); currentProviderId = ""; if (nativeLyrics != null) nativeLyrics.OnTrackChanged(""); }
     currentTrackHeading = "Apple Music 桌面歌词";
     if (!fresh) Empty("媒体连接中断", "正在重新连接；确认 Apple Music 仍在运行", "等待连接");
     else if (sample.Status == "Error") { Empty("媒体读取失败", "稍后自动重试；详情见提示", "获取失败"); currentDetailNotice = sample.Message ?? string.Empty; }
@@ -255,8 +263,29 @@ namespace AMLyrics {
     UpdateSettingsPanel(fresh, track);
     return;
    }
-   double offset = timing.Read(track.Key);
-   double position = LyricTiming.Position(sample, DateTime.UtcNow, offset);
+   string providerId = string.IsNullOrWhiteSpace(doc.ProviderId) ? "" : doc.ProviderId.Trim().ToLowerInvariant();
+   currentProviderId = providerId;
+   DateTime utcNow = DateTime.UtcNow;
+   double rawClockPosition = (media is TestMediaSource)
+    ? PlaybackMath.Position(sample, utcNow)
+    : playbackClock.UpdateAndRead(sample, utcNow);
+   NativeLyricsSnapshot currentNativeSnap = nativeLyrics == null ? null : nativeLyrics.ReadSnapshot();
+   if (nativeLyrics != null && !hasLocalOverride && track.IsPlaying && currentNativeSnap != null && nativeLyrics.IsFreshForCurrentTrack(currentNativeSnap)) {
+    var suggestion = autoCalibrator.Observe(
+     track.Key,
+     providerId,
+     doc,
+     currentNativeSnap,
+     rawClockPosition,
+     playbackClock.WasRecentlySeeked(1.5),
+     timing.HasExplicitOffset(track.Key, providerId));
+    if (suggestion != null) {
+     timing.SetAbsolute(track.Key, providerId, suggestion.SuggestedAbsoluteOffset);
+     SavePreferences();
+    }
+   }
+   double offset = timing.Read(track.Key, providerId);
+   double position = LyricTiming.PositionFromClock(rawClockPosition, offset);
    int index = PlaybackMath.FindLine(doc.Lines, position);
    displayedLineIndex = index;
    var resolved = LyricsTrackResolver.Resolve(doc, index, displaySettings.ShowTranslation, displaySettings.ShowRomanization);
@@ -271,15 +300,15 @@ namespace AMLyrics {
    third.SetLyricLine(resolved.Tertiary, null);
    UpdateTimerInterval(track.IsPlaying, lineHasWords);
    currentStatusText = track.IsPlaying ? "同步中" : "已暂停";
-   double adjustment = Math.Round(offset - LyricTiming.DefaultLeadSeconds, 1);
+   double adjustment = Math.Round(offset - LyricTiming.GetDefaultLeadSeconds(providerId), 2);
    if (Math.Abs(adjustment) > 0.001) {
-    string label = (adjustment > 0 ? "提前 " : "延后 ") + Math.Abs(adjustment).ToString("0.0") + " 秒";
+    string label = (adjustment > 0 ? "提前 " : "延后 ") + FormatOffsetSeconds(adjustment) + " 秒";
     currentTimingLabel = label;
    }
    if (!string.IsNullOrWhiteSpace(versionNotice) && versionNoticeKey == track.Key) {
     currentDetailNotice = versionNotice;
    }
-   UpdateLanguageStatus(resolved.HasTranslation, resolved.HasRomanization, nativeLyrics == null ? null : nativeLyrics.ReadSnapshot());
+   UpdateLanguageStatus(resolved.HasTranslation, resolved.HasRomanization, currentNativeSnap);
    UpdateSettingsPanel(fresh, track);
   }
   internal void SavePreview(string path, FrameworkElement surface = null) {
@@ -1009,6 +1038,9 @@ namespace AMLyrics {
    check(displaySettings.FontSize > 36 && current.ComputedWordSpanCount == longChars &&
     current.CurrentProgressX > progressBeforeResize && FitsTrackVertically(current),
     "Window: vertical edge font resize recalculates WordSpans proportionally without clipping");
+
+   // Stage 3: taskbar hidden while keeping tray icon
+   check(!ShowInTaskbar, "Window: overlay hides taskbar button while keeping system tray entry");
   }
  }
  public sealed class TestMediaSource : IMediaSource, IMediaSourceLifecycle {

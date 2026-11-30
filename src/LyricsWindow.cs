@@ -24,6 +24,8 @@ namespace AMLyrics {
   readonly MultiSourceLyricsProvider online;
   readonly AppleMusicNativeLyricsService nativeLyrics;
   readonly LyricTiming timing = new LyricTiming();
+  readonly PlaybackClock playbackClock = new PlaybackClock();
+  readonly LyricsAutoCalibrator autoCalibrator = new LyricsAutoCalibrator();
   readonly LyricsDisplaySettings displaySettings = new LyricsDisplaySettings();
   readonly LyricsOverlayChrome overlayChrome;
   readonly LyricsSettingsPanel settingsPanel;
@@ -44,6 +46,8 @@ namespace AMLyrics {
   string currentDetailNotice = string.Empty;
   string currentTimingLabel = "默认";
   string currentLanguageStatus = string.Empty;
+  string currentProviderId = string.Empty;
+  System.Drawing.Icon customTrayIcon;
   readonly Grid contentRoot;
   readonly Border leftResizeHandle;
   readonly Border rightResizeHandle;
@@ -80,6 +84,15 @@ namespace AMLyrics {
   [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr hwnd, int id, uint modifiers, uint key);
   [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr hwnd, int id);
   static Brush Brush(string hex) { var b = (SolidColorBrush)new BrushConverter().ConvertFromString(hex); b.Freeze(); return b; }
+  static System.Drawing.Icon LoadAppTrayIcon() {
+   try {
+    string exePath = System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName;
+    if (!string.IsNullOrWhiteSpace(exePath) && System.IO.File.Exists(exePath)) {
+     return System.Drawing.Icon.ExtractAssociatedIcon(exePath);
+    }
+   } catch { }
+   return null;
+  }
   public LyricsWindow(IMediaSource media, LocalLyricsProvider local, bool smoke, bool autoLaunch = false, string settingsPath = null) {
    smokeMode = smoke;
    autoLaunchMode = autoLaunch;
@@ -96,6 +109,7 @@ namespace AMLyrics {
    MinWidth = LyricsLayoutMetrics.MinimumWidth; MaxWidth = LyricsLayoutMetrics.MaximumWidth;
    MinHeight = LyricsLayoutMetrics.MinimumHeight; MaxHeight = LyricsLayoutMetrics.MaximumHeight;
    Topmost = true; AllowsTransparency = true; Background = Brushes.Transparent; Foreground = Ink;
+   ShowInTaskbar = false;
    WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.NoResize;
    WindowStartupLocation = WindowStartupLocation.CenterScreen;
    FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI, Microsoft YaHei");
@@ -177,7 +191,8 @@ namespace AMLyrics {
    Bind(Key.Add, ModifierKeys.Control, () => ResizeLyrics(2)); Bind(Key.OemMinus, ModifierKeys.Control, () => ResizeLyrics(-2));
    Bind(Key.Subtract, ModifierKeys.Control, () => ResizeLyrics(-2));
    if (!smoke) {
-    tray = new Forms.NotifyIcon { Text = "Apple Music 桌面歌词 · 双击显示", Icon = System.Drawing.SystemIcons.Application, Visible = true };
+    customTrayIcon = LoadAppTrayIcon();
+    tray = new Forms.NotifyIcon { Text = "Apple Music 桌面歌词 · 双击显示", Icon = customTrayIcon ?? System.Drawing.SystemIcons.Application, Visible = true };
     var menu = new Forms.ContextMenuStrip();
     menu.Items.Add("显示歌词", null, (s,e) => Dispatcher.BeginInvoke(new Action(() => SetEnabled(true))));
     trayLockItem = new Forms.ToolStripMenuItem("锁定歌词（Ctrl+Alt+Shift+L）", null, (s,e) => Dispatcher.BeginInvoke(new Action(() => SetLocked(!overlayChrome.IsLocked))));
@@ -228,6 +243,7 @@ namespace AMLyrics {
     if (hotkeyRegistered) UnregisterHotKey(handle, 1);
     if (lockHotkeyRegistered) UnregisterHotKey(handle, 2);
     if (tray != null) { tray.Visible = false; tray.ContextMenuStrip.Dispose(); tray.Dispose(); }
+    if (customTrayIcon != null) { customTrayIcon.Dispose(); customTrayIcon = null; }
     try {
      if (Application.Current != null && (Application.Current.MainWindow == null || ReferenceEquals(Application.Current.MainWindow, this))) {
       Application.Current.Shutdown();

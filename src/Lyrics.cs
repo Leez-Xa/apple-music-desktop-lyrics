@@ -15,6 +15,8 @@ namespace AMLyrics {
   public string Status = "Waiting";
   public string Message = "等待 Apple Music";
   public DateTime ReceivedAtUtc = DateTime.UtcNow;
+  public DateTime TimelineUpdatedUtc = DateTime.MinValue;
+  public double RawPositionSeconds;
  }
  public interface IMediaSource : IDisposable { MediaSample Read(); }
  public interface IMediaSourceLifecycle {
@@ -50,9 +52,34 @@ namespace AMLyrics {
   public const double MaxRelativeOffsetSeconds = 15.0;
   public const double MinOffsetSeconds = DefaultLeadSeconds - MaxRelativeOffsetSeconds;
   public const double MaxOffsetSeconds = DefaultLeadSeconds + MaxRelativeOffsetSeconds;
+  const double GlobalMinOffsetSeconds = -MaxRelativeOffsetSeconds;
   Dictionary<string,double> offsets = new Dictionary<string,double>();
+  public static string ComposeKey(string trackKey, string providerId) {
+   string baseKey = trackKey ?? "";
+   if (string.IsNullOrWhiteSpace(providerId)) return baseKey;
+   return baseKey + "||" + providerId.Trim().ToLowerInvariant();
+  }
+  public static double GetDefaultLeadSeconds(string providerId) {
+   if (!string.IsNullOrWhiteSpace(providerId) &&
+       string.Equals(providerId.Trim(), "amll", StringComparison.OrdinalIgnoreCase)) {
+    return 0.0;
+   }
+   return DefaultLeadSeconds;
+  }
   public double Read(string key) { double value; return key != null && offsets.TryGetValue(key, out value) ? value : DefaultLeadSeconds; }
+  public double Read(string trackKey, string providerId) {
+   if (trackKey != null) {
+    double value;
+    string composed = ComposeKey(trackKey, providerId);
+    if (offsets.TryGetValue(composed, out value)) return value;
+    if (!string.Equals(composed, trackKey, StringComparison.Ordinal) && offsets.TryGetValue(trackKey, out value)) return value;
+   }
+   return GetDefaultLeadSeconds(providerId);
+  }
   public double ReadRelative(string key) { return Math.Round(Read(key) - DefaultLeadSeconds, 1); }
+  public double ReadRelative(string trackKey, string providerId) {
+   return Math.Round(Read(trackKey, providerId) - GetDefaultLeadSeconds(providerId), 2);
+  }
   public double Adjust(string key, double delta) {
    double previous = Read(key);
    if (string.IsNullOrWhiteSpace(key) || !IsFinite(delta)) return previous;
@@ -63,22 +90,83 @@ namespace AMLyrics {
    }
    offsets[key] = value; return value;
   }
+  public double Adjust(string trackKey, string providerId, double delta) {
+   double previous = Read(trackKey, providerId);
+   if (string.IsNullOrWhiteSpace(trackKey) || !IsFinite(delta)) return previous;
+   double defaultLead = GetDefaultLeadSeconds(providerId);
+   double value = Math.Round(ClampOffsetForProvider(previous + delta, providerId), 2);
+   string composed = ComposeKey(trackKey, providerId);
+   if (Math.Abs(value - defaultLead) < 0.001) {
+    offsets.Remove(composed);
+    return defaultLead;
+   }
+   offsets[composed] = value;
+   return value;
+  }
+  public double SetRelative(string trackKey, string providerId, double relativeSeconds) {
+   double previous = Read(trackKey, providerId);
+   if (string.IsNullOrWhiteSpace(trackKey) || !IsFinite(relativeSeconds)) return previous;
+   double defaultLead = GetDefaultLeadSeconds(providerId);
+   return SetAbsolute(trackKey, providerId, defaultLead + relativeSeconds);
+  }
+  public double SetAbsolute(string trackKey, string providerId, double absoluteSeconds) {
+   double previous = Read(trackKey, providerId);
+   if (string.IsNullOrWhiteSpace(trackKey) || !IsFinite(absoluteSeconds)) return previous;
+   double defaultLead = GetDefaultLeadSeconds(providerId);
+   double value = Math.Round(ClampOffsetForProvider(absoluteSeconds, providerId), 2);
+   string composed = ComposeKey(trackKey, providerId);
+   if (Math.Abs(value - defaultLead) < 0.001) {
+    offsets.Remove(composed);
+    return defaultLead;
+   }
+   offsets[composed] = value;
+   return value;
+  }
+  public bool HasExplicitOffset(string trackKey, string providerId) {
+   if (string.IsNullOrWhiteSpace(trackKey)) return false;
+   string composed = ComposeKey(trackKey, providerId);
+   return offsets.ContainsKey(composed) || offsets.ContainsKey(trackKey);
+  }
   public void Reset(string key) { if (key != null) offsets.Remove(key); }
+  public void Reset(string trackKey, string providerId) {
+   if (trackKey == null) return;
+   offsets.Remove(ComposeKey(trackKey, providerId));
+  }
   public Dictionary<string,double> ReadOffsets() { return new Dictionary<string,double>(offsets); }
   public void LoadOffsets(IDictionary<string,double> values) { offsets = NormalizeOffsets(values); }
   internal static Dictionary<string,double> NormalizeOffsets(IDictionary<string,double> values) {
    var normalized = new Dictionary<string,double>();
    if (values == null) return normalized;
    foreach (var entry in values) {
-    if (!string.IsNullOrWhiteSpace(entry.Key) && IsFinite(entry.Value)) normalized[entry.Key] = ClampOffset(entry.Value);
+    if (!string.IsNullOrWhiteSpace(entry.Key) && IsFinite(entry.Value)) {
+     normalized[entry.Key] = ClampOffsetForKey(entry.Key, entry.Value);
+    }
    }
    return normalized;
   }
   static bool IsFinite(double value) { return !double.IsNaN(value) && !double.IsInfinity(value); }
   static double ClampOffset(double value) { return Math.Max(MinOffsetSeconds, Math.Min(MaxOffsetSeconds, value)); }
+  static double ClampOffsetForProvider(double value, string providerId) {
+   double defaultLead = GetDefaultLeadSeconds(providerId);
+   return Math.Max(defaultLead - MaxRelativeOffsetSeconds, Math.Min(defaultLead + MaxRelativeOffsetSeconds, value));
+  }
+  static double ClampOffsetForKey(string key, double value) {
+   if (!string.IsNullOrEmpty(key)) {
+    int sep = key.LastIndexOf("||", StringComparison.Ordinal);
+    if (sep >= 0 && sep + 2 < key.Length) {
+     return ClampOffsetForProvider(value, key.Substring(sep + 2));
+    }
+   }
+   return ClampOffset(value);
+  }
   public static double Position(MediaSample sample, DateTime now, double offset) {
    // Positive offset means show each lyric earlier; negative allows a delayed first line/prelude.
    return PlaybackMath.Position(sample, now) + ClampOffset(offset);
+  }
+  public static double PositionFromClock(double clockSeconds, double offset) {
+   double safeClock = IsFinite(clockSeconds) ? clockSeconds : 0.0;
+   double safeOffset = IsFinite(offset) ? Math.Max(GlobalMinOffsetSeconds, Math.Min(MaxOffsetSeconds, offset)) : 0.0;
+   return safeClock + safeOffset;
   }
  }
  public static class LrcParser {

@@ -262,7 +262,7 @@ namespace AMLyrics {
    resetTimingButton = MakeButton("恢复默认", "恢复当前歌曲默认校时", delegate { if (resetTiming != null) resetTiming(); });
    resetRow.Children.Add(resetTimingButton);
    TextBlock syncHint = new TextBlock {
-    Text = "仅对当前歌曲生效（范围 ±15 秒，自动保存）",
+    Text = "按当前歌曲与词源分别保存（范围 ±15 秒，自动保存）",
     Foreground = new SolidColorBrush(Color.FromRgb(88, 91, 101)),
     FontSize = 11.5, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0)
    };

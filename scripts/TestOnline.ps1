@@ -4,7 +4,7 @@ $folder = Join-Path $root ('work\online-tests-' + (Get-Date -Format 'yyyyMMdd-HH
 $null = New-Item -ItemType Directory -Path $folder
 $framework = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
 $exe = Join-Path $folder 'OnlineTests.exe'
-& (Join-Path $framework 'csc.exe') /nologo /target:exe /platform:x64 /utf8output ('/reference:' + (Join-Path $framework 'System.Net.Http.dll')) ('/reference:' + (Join-Path $framework 'System.Web.Extensions.dll')) ('/reference:' + (Join-Path $framework 'System.Xml.dll')) ('/out:' + $exe) (Join-Path $root 'src\Contracts.cs') (Join-Path $root 'src\Lyrics.cs') (Join-Path $root 'src\WordLyricsParsers.cs') (Join-Path $root 'src\LyricsTrackResolver.cs') (Join-Path $root 'src\LrclibLyrics.cs') (Join-Path $root 'src\MultiSourceLyricsProvider.cs') (Join-Path $root 'tests\OnlineTests.cs')
+& (Join-Path $framework 'csc.exe') /nologo /target:exe /platform:x64 /utf8output ('/reference:' + (Join-Path $framework 'System.Net.Http.dll')) ('/reference:' + (Join-Path $framework 'System.Web.Extensions.dll')) ('/reference:' + (Join-Path $framework 'System.Xml.dll')) ('/out:' + $exe) (Join-Path $root 'src\Contracts.cs') (Join-Path $root 'src\Lyrics.cs') (Join-Path $root 'src\KrcParser.cs') (Join-Path $root 'src\WordLyricsParsers.cs') (Join-Path $root 'src\LyricsTrackResolver.cs') (Join-Path $root 'src\LrclibLyrics.cs') (Join-Path $root 'src\KugouLyricsProvider.cs') (Join-Path $root 'src\AmllTtmlLyricsProvider.cs') (Join-Path $root 'src\MultiSourceLyricsProvider.cs') (Join-Path $root 'tests\OnlineTests.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Online provider test compilation failed.' }
 $log = & $exe
 $code = $LASTEXITCODE

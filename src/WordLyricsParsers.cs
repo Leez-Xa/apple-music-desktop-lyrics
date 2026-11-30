@@ -867,6 +867,9 @@ namespace AMLyrics {
    if (ext == ".yrc" || YrcParser.LooksLikeYrc(text)) {
     return YrcParser.Parse(text, source);
    }
+   if (ext == ".krc" || KrcParser.LooksLikeKrc(text)) {
+    return KrcParser.Parse(text, source);
+   }
    return LrcParser.Parse(text, source);
   }
  }

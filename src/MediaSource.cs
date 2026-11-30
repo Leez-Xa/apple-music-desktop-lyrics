@@ -93,10 +93,17 @@ namespace AMLyrics {
      if (!DateTime.TryParse(Text(data,"CapturedAtUtc"), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out captured)) {
       captured = DateTime.UtcNow; sample.TimelineReliable = false;
      }
+     DateTime timelineUpdated;
+     if (!DateTime.TryParse(Text(data,"TimelineUpdatedUtc"), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out timelineUpdated)) {
+      timelineUpdated = DateTime.MinValue;
+     }
+     sample.TimelineUpdatedUtc = timelineUpdated;
+     double positionSeconds = Number(data,"PositionSeconds");
+     sample.RawPositionSeconds = data.ContainsKey("RawPositionSeconds") ? Number(data,"RawPositionSeconds") : positionSeconds;
      string appId = Text(data,"SourceAppId");
      sample.Track = new TrackSnapshot {
       Title = Text(data,"Title"), Artist = Text(data,"Artist"), Album = Text(data,"Album"), SourceAppId = appId,
-      PositionSeconds = Number(data,"PositionSeconds"), DurationSeconds = Number(data,"DurationSeconds"),
+      PositionSeconds = positionSeconds, DurationSeconds = Number(data,"DurationSeconds"),
       PlaybackRate = Number(data,"PlaybackRate"), CapturedAtUtc = captured, IsPlaying = Flag(data,"IsPlaying"),
       IsAppleMusic = appId.IndexOf("AppleMusic", StringComparison.OrdinalIgnoreCase) >= 0
      };

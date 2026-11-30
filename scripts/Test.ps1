@@ -7,7 +7,7 @@ $null = New-Item -ItemType Directory -Path $testDirectory
 $framework = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
 $compiler = Join-Path $framework 'csc.exe'
 $testExe = Join-Path $testDirectory 'CoreTests.exe'
-& $compiler /nologo /target:exe /platform:x64 /utf8output ('/reference:' + (Join-Path $framework 'System.Xml.dll')) ('/out:' + $testExe) (Join-Path $root 'src\Contracts.cs') (Join-Path $root 'src\Lyrics.cs') (Join-Path $root 'src\WordLyricsParsers.cs') (Join-Path $root 'src\LyricsTrackResolver.cs') (Join-Path $root 'tests\CoreTests.cs')
+& $compiler /nologo /target:exe /platform:x64 /utf8output ('/reference:' + (Join-Path $framework 'System.Xml.dll')) ('/reference:' + (Join-Path $framework 'System.Web.Extensions.dll')) ('/out:' + $testExe) (Join-Path $root 'src\Contracts.cs') (Join-Path $root 'src\Lyrics.cs') (Join-Path $root 'src\KrcParser.cs') (Join-Path $root 'src\WordLyricsParsers.cs') (Join-Path $root 'src\LyricsTrackResolver.cs') (Join-Path $root 'tests\CoreTests.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Test compilation failed.' }
 [IO.File]::WriteAllText((Join-Path $testDirectory 'utf8.lrc'), "[00:00]中文歌词", (New-Object Text.UTF8Encoding($false)))
 [IO.File]::WriteAllText((Join-Path $testDirectory 'utf16.lrc'), "[00:00]中文歌词", [Text.Encoding]::Unicode)
