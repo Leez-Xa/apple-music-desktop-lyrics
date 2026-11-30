@@ -58,6 +58,10 @@ namespace AMLyrics {
   public int CurrentRecordId;
   public bool HasSearchedAll;
  }
+ internal sealed class LrclibCandidateDocument {
+  public int RecordId;
+  public LyricDocument Document;
+ }
  public sealed class LrclibLyricsProvider : ILyricsProvider, IDisposable {
   sealed class Cached {
    public LyricDocument Document;
@@ -342,6 +346,55 @@ namespace AMLyrics {
     };
    }
    return document;
+  }
+  internal async Task<List<LrclibCandidateDocument>> FetchCandidatesAsync(TrackSnapshot track, CancellationToken token) {
+   token.ThrowIfCancellationRequested();
+   if (track == null) return new List<LrclibCandidateDocument>();
+   await GetAsync(track, token).ConfigureAwait(false);
+   var metadata = LyricsMetadata.FromTrack(track);
+   if (metadata.Duration <= 0) return new List<LrclibCandidateDocument>();
+   string key = BuildCacheKey(track, metadata.Duration);
+   List<LrclibRecord> candidates;
+   int selectedIndex;
+   bool searchedAll;
+   LyricDocument selectedDocument;
+   lock (gate) {
+    Cached item;
+    if (!cache.TryGetValue(key, out item)) return new List<LrclibCandidateDocument>();
+    candidates = item.Candidates ?? new List<LrclibRecord>();
+    selectedIndex = item.SelectedIndex;
+    searchedAll = item.SearchedAll;
+    selectedDocument = item.Document;
+   }
+   if (!searchedAll) {
+    int preferredId;
+    lock (gate) preferredIds.TryGetValue(track.Key, out preferredId);
+    LrclibRecord currentRecord = selectedIndex >= 0 && selectedIndex < candidates.Count ? candidates[selectedIndex] : null;
+    var expanded = await SearchAllCandidatesAsync(metadata, candidates, token, preferredId).ConfigureAwait(false);
+    int expandedIndex = currentRecord == null ? -1 : expanded.FindIndex(r => RecordsEqual(r, currentRecord));
+    if (expandedIndex < 0 && preferredId > 0) expandedIndex = expanded.FindIndex(r => r != null && r.id == preferredId);
+    if (expandedIndex < 0) expandedIndex = 0;
+    selectedDocument = expanded.Count > 0 ? BuildDocument(expanded[expandedIndex], expandedIndex, expanded.Count) : null;
+    if (selectedDocument == null) { expanded = new List<LrclibRecord>(); expandedIndex = 0; }
+    lock (gate) {
+     if (cache.Count >= 128) cache.Clear();
+     cache[key] = new Cached {
+      Document = selectedDocument,
+      Expires = DateTime.UtcNow.AddMinutes(selectedDocument == null ? 2 : 720),
+      Candidates = expanded,
+      SelectedIndex = expandedIndex,
+      SearchedAll = true
+     };
+    }
+    candidates = expanded;
+   }
+   var result = new List<LrclibCandidateDocument>(candidates.Count);
+   for (int i = 0; i < candidates.Count; i++) {
+    LyricDocument document = BuildDocument(candidates[i], i, candidates.Count);
+    if (document == null) continue;
+    result.Add(new LrclibCandidateDocument { RecordId = candidates[i].id, Document = document });
+   }
+   return result;
   }
   public async Task<LyricDocument> SwitchCandidateAsync(TrackSnapshot track, CancellationToken token) {
    token.ThrowIfCancellationRequested();

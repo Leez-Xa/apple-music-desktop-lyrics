@@ -785,6 +785,14 @@ namespace AMLyrics {
    return doc;
   }
 
+  internal async Task<List<LrclibCandidateDocument>> FetchCandidatesAsync(TrackSnapshot track, CancellationToken cancellationToken) {
+   var candidates = await provider.FetchCandidatesAsync(track, cancellationToken).ConfigureAwait(false);
+   for (int i = 0; i < candidates.Count; i++) {
+    if (candidates[i].Document != null) candidates[i].Document.ProviderId = ProviderId;
+   }
+   return candidates;
+  }
+
   public void Dispose() {
    if (ownsProvider) provider.Dispose();
   }
@@ -801,6 +809,7 @@ namespace AMLyrics {
   sealed class SourceCandidate {
    public string ProviderId = "";
    public string DisplayName = "";
+   public int RecordId;
    public LyricDocument Document;
   }
 
@@ -938,7 +947,7 @@ namespace AMLyrics {
    }
   }
 
-  async Task<SourceCandidate> FetchSingleSourceIsolatedAsync(
+  async Task<List<SourceCandidate>> FetchSourceCandidatesIsolatedAsync(
    IOnlineLyricsSource source,
    TrackSnapshot track,
    CancellationToken outerToken) {
@@ -946,19 +955,33 @@ namespace AMLyrics {
    using (var timeoutCts = new CancellationTokenSource(perSourceTimeout))
    using (var linked = CancellationTokenSource.CreateLinkedTokenSource(outerToken, timeoutCts.Token)) {
     try {
-     LyricDocument doc = await source.FetchBestAsync(track, linked.Token).ConfigureAwait(false);
-     if (doc == null || doc.Lines == null || doc.Lines.Count == 0) return null;
-     string pid = !string.IsNullOrWhiteSpace(doc.ProviderId) ? doc.ProviderId : (source.ProviderId ?? "");
-     return new SourceCandidate {
-      ProviderId = pid,
-      DisplayName = source.DisplayName ?? pid,
-      Document = doc
+     var adapter = source as LrclibOnlineSourceAdapter;
+     if (adapter != null) {
+      var records = await adapter.FetchCandidatesAsync(track, linked.Token).ConfigureAwait(false);
+      var candidates = new List<SourceCandidate>(records.Count);
+      for (int i = 0; i < records.Count; i++) {
+       LyricDocument doc = records[i].Document;
+       if (doc == null || doc.Lines == null || doc.Lines.Count == 0) continue;
+       candidates.Add(new SourceCandidate {
+        ProviderId = adapter.ProviderId,
+        DisplayName = source.DisplayName ?? adapter.ProviderId,
+        RecordId = records[i].RecordId,
+        Document = doc
+       });
+      }
+      return candidates;
+     }
+     LyricDocument best = await source.FetchBestAsync(track, linked.Token).ConfigureAwait(false);
+     if (best == null || best.Lines == null || best.Lines.Count == 0) return new List<SourceCandidate>();
+     string pid = !string.IsNullOrWhiteSpace(best.ProviderId) ? best.ProviderId : (source.ProviderId ?? "");
+     return new List<SourceCandidate> {
+      new SourceCandidate { ProviderId = pid, DisplayName = source.DisplayName ?? pid, Document = best }
      };
     } catch (OperationCanceledException) {
      if (outerToken.IsCancellationRequested) throw;
-     return null;
+     return new List<SourceCandidate>();
     } catch (Exception) {
-     return null;
+     return new List<SourceCandidate>();
     }
    }
   }
@@ -979,21 +1002,25 @@ namespace AMLyrics {
     preferredSources.TryGetValue(track.Key, out preferredProviderId);
    }
 
-   var tasks = new Task<SourceCandidate>[sources.Count];
+   var tasks = new Task<List<SourceCandidate>>[sources.Count];
    for (int i = 0; i < sources.Count; i++) {
-    tasks[i] = FetchSingleSourceIsolatedAsync(sources[i], track, cancellationToken);
+    tasks[i] = FetchSourceCandidatesIsolatedAsync(sources[i], track, cancellationToken);
    }
 
-   SourceCandidate[] rawResults = await Task.WhenAll(tasks).ConfigureAwait(false);
+   List<SourceCandidate>[] rawResults = await Task.WhenAll(tasks).ConfigureAwait(false);
    cancellationToken.ThrowIfCancellationRequested();
 
    var deduped = new List<SourceCandidate>();
-   var seenProviders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+   var seenCandidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
    for (int i = 0; i < rawResults.Length; i++) {
-    SourceCandidate sc = rawResults[i];
-    if (sc == null || sc.Document == null || sc.Document.Lines == null || sc.Document.Lines.Count == 0) continue;
-    if (!seenProviders.Add(sc.ProviderId)) continue;
-    deduped.Add(sc);
+    List<SourceCandidate> sourceCandidates = rawResults[i];
+    for (int j = 0; j < sourceCandidates.Count; j++) {
+     SourceCandidate sc = sourceCandidates[j];
+     if (sc == null || sc.Document == null || sc.Document.Lines == null || sc.Document.Lines.Count == 0) continue;
+     string candidateKey = sc.ProviderId + "|" + (sc.RecordId > 0 ? sc.RecordId.ToString(CultureInfo.InvariantCulture) : "best");
+     if (!seenCandidates.Add(candidateKey)) continue;
+     deduped.Add(sc);
+    }
    }
 
    var ordered = deduped
@@ -1013,13 +1040,21 @@ namespace AMLyrics {
     formattedCandidates.Add(new SourceCandidate {
      ProviderId = sc.ProviderId,
      DisplayName = sc.DisplayName,
+     RecordId = sc.RecordId,
      Document = WrapFormattedDocument(sc.Document, sc.ProviderId, formattedLabel)
     });
    }
 
    int selectedIndex = 0;
    if (totalCount > 0 && !string.IsNullOrWhiteSpace(preferredProviderId)) {
-    int foundIndex = formattedCandidates.FindIndex(c => string.Equals(c.ProviderId, preferredProviderId, StringComparison.OrdinalIgnoreCase));
+    int foundIndex = -1;
+    if (string.Equals(preferredProviderId, "lrclib", StringComparison.OrdinalIgnoreCase) && LrclibProvider != null) {
+     int preferredRecordId = LrclibProvider.ReadCandidateState(track).CurrentRecordId;
+     if (preferredRecordId > 0) {
+      foundIndex = formattedCandidates.FindIndex(c => string.Equals(c.ProviderId, "lrclib", StringComparison.OrdinalIgnoreCase) && c.RecordId == preferredRecordId);
+     }
+    }
+    if (foundIndex < 0) foundIndex = formattedCandidates.FindIndex(c => string.Equals(c.ProviderId, preferredProviderId, StringComparison.OrdinalIgnoreCase));
     if (foundIndex >= 0) selectedIndex = foundIndex;
    }
 
@@ -1057,6 +1092,7 @@ namespace AMLyrics {
     await GetAsync(track, cancellationToken).ConfigureAwait(false);
    }
 
+   SourceCandidate next;
    lock (gate) {
     CachedEntry item;
     if (!cache.TryGetValue(key, out item) || item.Candidates == null || item.Candidates.Count == 0) {
@@ -1064,14 +1100,17 @@ namespace AMLyrics {
     }
     int total = item.Candidates.Count;
     int nextIndex = total > 1 ? (item.SelectedIndex + 1) % total : 0;
-    SourceCandidate next = item.Candidates[nextIndex];
+    next = item.Candidates[nextIndex];
     item.SelectedIndex = nextIndex;
     item.Document = next.Document;
     if (total > 1 && !string.IsNullOrWhiteSpace(next.ProviderId)) {
      preferredSources[track.Key] = next.ProviderId;
     }
-    return next.Document;
    }
+   if (string.Equals(next.ProviderId, "lrclib", StringComparison.OrdinalIgnoreCase) && next.RecordId > 0 && LrclibProvider != null) {
+    LrclibProvider.SetPreferredId(track.Key, next.RecordId);
+   }
+   return next.Document;
   }
 
   public void Invalidate(TrackSnapshot track) {

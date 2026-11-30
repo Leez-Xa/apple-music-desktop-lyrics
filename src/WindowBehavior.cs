@@ -167,6 +167,7 @@ namespace AMLyrics {
    var state = lyrics.Read();
    if (online != null && !state.Loading && state.Document == null && DateTime.UtcNow >= retryAt && attempts < 3) {
     attempts++; retryAt = DateTime.UtcNow.AddSeconds(60);
+    online.Invalidate(track);
     pendingSelection = lyrics.SelectAsync(track); state = lyrics.Read();
    }
    if (state.Loading) {
