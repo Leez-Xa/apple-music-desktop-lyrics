@@ -68,6 +68,7 @@ namespace AMLyrics {
   double lyricSize = LyricsLayoutMetrics.DefaultFontSize;
   int displayedLineIndex = -1;
   IntPtr handle;
+  string preferredScreenDeviceName = "";
   bool hotkeyRegistered;
   bool lockHotkeyRegistered;
   internal enum ResizeEdge { Left, Right, Top, Bottom }
@@ -514,10 +515,56 @@ namespace AMLyrics {
   }
   void KeepWindowVisible() {
    if (double.IsNaN(Left) || double.IsNaN(Top) || double.IsNaN(Width) || ActualHeight <= 0) return;
-   Rect workArea = SystemParameters.WorkArea;
+   IntPtr hwnd = new WindowInteropHelper(this).Handle;
+   if (hwnd == IntPtr.Zero) return;
+   Forms.Screen screen = FindScreen(preferredScreenDeviceName);
+   preferredScreenDeviceName = "";
+   if (screen == null) screen = CurrentScreen(hwnd);
+   Rect workArea = ScreenWorkAreaDip(screen, hwnd);
    Rect visible = LyricsWindowGeometry.KeepVisible(new Rect(Left, Top, Width, ActualHeight), workArea, 0);
    Left = visible.Left; Top = visible.Top;
    current.AlignInkToTop = visible.Top <= workArea.Top + 0.5;
+  }
+  static Forms.Screen FindScreen(string deviceName) {
+   if (string.IsNullOrWhiteSpace(deviceName)) return null;
+   foreach (Forms.Screen screen in Forms.Screen.AllScreens) {
+    if (string.Equals(screen.DeviceName, deviceName, StringComparison.OrdinalIgnoreCase)) return screen;
+   }
+   return null;
+  }
+  Forms.Screen CurrentScreen(IntPtr hwnd) {
+   try {
+    if (hwnd != IntPtr.Zero) return Forms.Screen.FromHandle(hwnd);
+    if (!double.IsNaN(Left) && !double.IsNaN(Top) && !double.IsNaN(Width)) {
+     double scaleX, scaleY;
+     if (!TryGetDpiScale(hwnd, out scaleX, out scaleY)) { scaleX = 1.0; scaleY = 1.0; }
+     var point = new System.Drawing.Point(
+      (int)Math.Round((Left + Width / 2) * scaleX),
+      (int)Math.Round((Top + Math.Max(1, ActualHeight) / 2) * scaleY));
+     return Forms.Screen.FromPoint(point);
+    }
+   } catch { }
+   return Forms.Screen.PrimaryScreen;
+  }
+  Rect ScreenWorkAreaDip(Forms.Screen screen, IntPtr hwnd) {
+   System.Drawing.Rectangle area = screen.WorkingArea;
+   double scaleX, scaleY;
+   if (!TryGetDpiScale(hwnd, out scaleX, out scaleY)) { scaleX = 1.0; scaleY = 1.0; }
+   return new Rect(area.Left / scaleX, area.Top / scaleY, area.Width / scaleX, area.Height / scaleY);
+  }
+  bool TryGetDpiScale(IntPtr hwnd, out double scaleX, out double scaleY) {
+   PresentationSource source = null;
+   try { if (hwnd != IntPtr.Zero) source = HwndSource.FromHwnd(hwnd); } catch { }
+   if (source == null) source = PresentationSource.FromVisual(this);
+   if (source != null && source.CompositionTarget != null) {
+    Matrix toDevice = source.CompositionTarget.TransformToDevice;
+    if (toDevice.M11 > 0 && toDevice.M22 > 0) {
+     scaleX = toDevice.M11; scaleY = toDevice.M22;
+     return true;
+    }
+   }
+   scaleX = 1.0; scaleY = 1.0;
+   return false;
   }
   internal void LoadStartupPreferences(LyricsPreferencesStore store, bool forceEnable = true, bool applyVisibility = true) {
    var result = store.Load();
@@ -535,10 +582,8 @@ namespace AMLyrics {
    configurationNotice = result.Succeeded ? string.Empty : "设置未保存：" + result.Error;
   }
   string CurrentScreenDeviceName() {
-   try {
-    IntPtr hwnd = new WindowInteropHelper(this).Handle;
-    return hwnd == IntPtr.Zero ? Forms.Screen.PrimaryScreen.DeviceName : Forms.Screen.FromHandle(hwnd).DeviceName;
-   } catch { return string.Empty; }
+   try { return CurrentScreen(new WindowInteropHelper(this).Handle).DeviceName; }
+   catch { return string.Empty; }
   }
   internal LyricsWindowPreferences ReadPreferencesForPersistence() {
    return new LyricsWindowPreferences {
@@ -551,6 +596,7 @@ namespace AMLyrics {
   internal void ApplyPreferencesFromPersistence(LyricsWindowPreferences preferences, bool applyVisibility = true) {
    if (preferences == null) return;
    var copy = preferences.Clone(); copy.Normalize();
+   preferredScreenDeviceName = copy.ScreenDeviceName ?? "";
    userEnabled = copy.Enabled;
    timing.LoadOffsets(copy.TimingOffsets);
    if (online != null) {
