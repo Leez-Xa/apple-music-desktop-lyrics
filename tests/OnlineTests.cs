@@ -228,15 +228,11 @@ class OnlineTests {
    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
   });
 
+  var lrclibA = new LrclibRecord { id = 77701, trackName = "七里香", artistName = "周杰伦", albumName = "七里香", duration = 299, syncedLyrics = "[00:01.00]LRCLIB Version 1" };
+  var lrclibB = new LrclibRecord { id = 77702, trackName = "七里香", artistName = "周杰伦", albumName = "七里香", duration = 299.1, syncedLyrics = "[00:01.10]LRCLIB Version 2\n[00:05.00]Second line" };
+  var lrclibC = new LrclibRecord { id = 77703, trackName = "七里香", artistName = "周杰伦", albumName = "精选", duration = 299, syncedLyrics = "[00:01.20]LRCLIB Version 3" };
   var lrclibHandler = new Handler((request, token) => Task.FromResult(
-   Json(new LrclibRecord {
-    id = 77701,
-    trackName = "七里香",
-    artistName = "周杰伦",
-    albumName = "七里香",
-    duration = 299,
-    syncedLyrics = "[00:01.00]窗外的麻雀 (LRCLIB 逐行)"
-   })));
+   request.RequestUri.AbsolutePath == "/api/get" ? Json(lrclibA) : Json(new[] { lrclibC, lrclibB, lrclibA })));
 
   using (var qq = new QqMusicLyricsProvider(qqHandler))
   using (var ne = new NetEaseLyricsProvider(neHandler))
@@ -246,32 +242,66 @@ class OnlineTests {
    var state1 = multi.ReadCandidateState(song);
    Check(doc1 != null && doc1.ProviderId == "qq" && doc1.IsWordSynchronized &&
     doc1.Lines[0].Translation == "Sparrow outside the window" &&
-    doc1.Source.Contains("QQ 音乐（逐字）") && doc1.Source.Contains("版本 1/3") &&
-    state1.TotalCount == 3 && state1.CurrentIndex == 0 && state1.HasSearchedAll,
-    "MultiSource: selects QQ QRC word-synced Top 1 first with 3-source candidate state 1/3");
+    doc1.Source.Contains("QQ 音乐（逐字）") && doc1.Source.Contains("版本 1/5") &&
+    state1.TotalCount == 5 && state1.CurrentIndex == 0 && state1.HasSearchedAll,
+    "MultiSource: selects QQ QRC word-synced Top 1 and exposes all source plus LRCLIB Top-3 candidates");
 
    var doc2 = await multi.SwitchCandidateAsync(song, CancellationToken.None);
    var state2 = multi.ReadCandidateState(song);
    Check(doc2 != null && doc2.ProviderId == "netease" && doc2.IsWordSynchronized &&
     doc2.Lines[0].Romanization == "chuang wai" &&
-    doc2.Source.Contains("网易云音乐（逐字）") && doc2.Source.Contains("版本 2/3") &&
-    state2.CurrentIndex == 1 && state2.TotalCount == 3,
-    "MultiSource: SwitchCandidateAsync cycles cleanly to NetEase YRC 2/3");
+    doc2.Source.Contains("网易云音乐（逐字）") && doc2.Source.Contains("版本 2/5") &&
+    state2.CurrentIndex == 1 && state2.TotalCount == 5,
+    "MultiSource: SwitchCandidateAsync cycles cleanly to NetEase YRC 2/5");
 
    var doc3 = await multi.SwitchCandidateAsync(song, CancellationToken.None);
    Check(doc3 != null && doc3.ProviderId == "lrclib" && !doc3.IsWordSynchronized &&
-    doc3.Source.Contains("LRCLIB（逐行）") && doc3.Source.Contains("版本 3/3"),
-    "MultiSource: SwitchCandidateAsync cycles to LRCLIB line-synced 3/3");
+    doc3.Lines[0].Text == "LRCLIB Version 1" && doc3.Source.Contains("LRCLIB（逐行）") && doc3.Source.Contains("版本 3/5"),
+    "MultiSource: SwitchCandidateAsync reaches LRCLIB version 1/3");
+
+   var doc4 = await multi.SwitchCandidateAsync(song, CancellationToken.None);
+   Check(doc4 != null && doc4.ProviderId == "lrclib" && doc4.Lines[0].Text == "LRCLIB Version 2" && doc4.Source.Contains("版本 4/5"),
+    "MultiSource: SwitchCandidateAsync reaches LRCLIB version 2/3");
+
+   var doc5 = await multi.SwitchCandidateAsync(song, CancellationToken.None);
+   Check(doc5 != null && doc5.ProviderId == "lrclib" && doc5.Lines[0].Text == "LRCLIB Version 3" && doc5.Source.Contains("版本 5/5") &&
+    lrc.Provider.ReadPreferredIds()[song.Key] == 77703,
+    "MultiSource: SwitchCandidateAsync reaches LRCLIB version 3/3 and persists its record id");
 
    var docWrap = await multi.SwitchCandidateAsync(song, CancellationToken.None);
-   Check(docWrap != null && docWrap.ProviderId == "qq" && docWrap.Source.Contains("版本 1/3"),
-    "MultiSource: SwitchCandidateAsync wraps back to 1/3");
+   Check(docWrap != null && docWrap.ProviderId == "qq" && docWrap.Source.Contains("版本 1/5"),
+    "MultiSource: SwitchCandidateAsync wraps back to 1/5");
 
    multi.SetPreferredSource(song.Key, "netease");
    multi.Invalidate(song);
    var restored = await multi.GetAsync(song, CancellationToken.None);
-   Check(restored != null && restored.ProviderId == "netease" && restored.Source.Contains("版本 2/3"),
+   Check(restored != null && restored.ProviderId == "netease" && restored.Source.Contains("版本 2/5"),
     "MultiSource: PreferredSources restores user-chosen source after cache invalidation");
+
+   multi.SetPreferredSource(song.Key, "lrclib");
+   multi.Invalidate(song);
+   var restoredLrclib = await multi.GetAsync(song, CancellationToken.None);
+   Check(restoredLrclib != null && restoredLrclib.ProviderId == "lrclib" && restoredLrclib.Lines[0].Text == "LRCLIB Version 3" && restoredLrclib.Source.Contains("版本 5/5"),
+    "MultiSource: preferred LRCLIB record restores version 3/3 after cache invalidation");
+  }
+
+  int retryCalls = 0;
+  var retrySource = new StubOnlineSource("qq", "QQ 音乐", (t, ct) => {
+   retryCalls++;
+   if (retryCalls == 1) return Task.FromResult<LyricDocument>(null);
+   var retryDoc = LrcParser.Parse("[00:01.00]Recovered", "");
+   retryDoc.ProviderId = "qq";
+   return Task.FromResult(retryDoc);
+  });
+  using (var retryProvider = new MultiSourceLyricsProvider(new IOnlineLyricsSource[] { retrySource }, TimeSpan.FromSeconds(2))) {
+   Check(await retryProvider.GetAsync(song, CancellationToken.None) == null && retryCalls == 1,
+    "Retry: first no-match is cached");
+   Check(await retryProvider.GetAsync(song, CancellationToken.None) == null && retryCalls == 1,
+    "Retry: ordinary lookup does not bypass the temporary no-match cache");
+   retryProvider.Invalidate(song);
+   var recovered = await retryProvider.GetAsync(song, CancellationToken.None);
+   Check(recovered != null && retryCalls == 2,
+    "Retry: explicit retry invalidates the no-match cache and requests again");
   }
 
   var slowFailingSource = new StubOnlineSource("qq", "QQ 音乐", async (t, ct) => {

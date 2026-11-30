@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Threading;
+using System.Windows;
 using System.Windows.Media;
 using AMLyrics;
 
@@ -35,6 +36,7 @@ class Stage2Tests {
 
    try {
     TestLayoutMethod1();
+    TestWindowGeometry();
     TestLyricsTrackResolver();
     TestNativeLyricsParser();
     TestNativeLyricsAligner();
@@ -104,6 +106,17 @@ class Stage2Tests {
   Near(bottomGrow, 60, "Vertical Resize: dragging bottom edge downward clamps at maximum font size 60");
   double bottomShrink = LyricsLayoutMetrics.ComputeVerticalResizeFontSize(30, 100, -20, false);
   Near(bottomShrink, 24, "Vertical Resize: dragging bottom edge upward shrinks font size proportionally");
+ }
+
+ static void TestWindowGeometry() {
+  var secondaryWorkArea = new Rect(-1920, 0, 1920, 1080);
+  var visible = LyricsWindowGeometry.KeepVisible(new Rect(-2200, -80, 520, 140), secondaryWorkArea, 0);
+  Check(visible.Left >= secondaryWorkArea.Left && visible.Right <= secondaryWorkArea.Right &&
+   visible.Top >= secondaryWorkArea.Top && visible.Bottom <= secondaryWorkArea.Bottom,
+   "WindowGeometry: keeps a window inside a secondary monitor with negative coordinates");
+  var oversized = LyricsWindowGeometry.KeepVisible(new Rect(-3000, -200, 3000, 1400), secondaryWorkArea, 0);
+  Near(oversized.Width, secondaryWorkArea.Width, "WindowGeometry: oversized width clamps to monitor work area");
+  Near(oversized.Height, secondaryWorkArea.Height, "WindowGeometry: oversized height clamps to monitor work area");
  }
 
  static void TestLyricsTrackResolver() {
