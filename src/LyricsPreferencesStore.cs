@@ -231,6 +231,9 @@ namespace AMLyrics {
     ScreenDeviceName = preferences.ScreenDeviceName ?? "",
     Width = FiniteOrDefault(preferences.Width, LyricsWindowPreferences.DefaultWidth),
     TimingOffsets = preferences.TimingOffsets.Count == 0 ? null : preferences.TimingOffsets,
+    AutoTimingOffsets = preferences.AutoTimingOffsets == null || preferences.AutoTimingOffsets.Count == 0
+     ? null
+     : preferences.AutoTimingOffsets,
     PreferredLrclibIds = preferences.PreferredLrclibIds == null || preferences.PreferredLrclibIds.Count == 0
      ? null
      : LyricsWindowPreferences.NormalizePreferredLrclibIds(preferences.PreferredLrclibIds),
@@ -314,6 +317,7 @@ namespace AMLyrics {
     ScreenDeviceName = persisted.ScreenDeviceName ?? "",
     Width = FiniteOrDefault(persisted.Width, LyricsWindowPreferences.DefaultWidth),
     TimingOffsets = persisted.TimingOffsets,
+    AutoTimingOffsets = persisted.AutoTimingOffsets,
     PreferredLrclibIds = LyricsWindowPreferences.NormalizePreferredLrclibIds(persisted.PreferredLrclibIds),
     PreferredSources = LyricsWindowPreferences.NormalizePreferredSources(persisted.PreferredSources),
     Display = new LyricsDisplaySettings {
@@ -390,6 +394,7 @@ namespace AMLyrics {
    public double? Width { get; set; }
    public PersistedDisplaySettings Display { get; set; }
    public Dictionary<string,double> TimingOffsets { get; set; }
+   public Dictionary<string,double> AutoTimingOffsets { get; set; }
    public Dictionary<string,int> PreferredLrclibIds { get; set; }
    public Dictionary<string,string> PreferredSources { get; set; }
   }

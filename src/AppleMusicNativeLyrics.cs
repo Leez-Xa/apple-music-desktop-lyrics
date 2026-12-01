@@ -565,6 +565,7 @@ namespace AMLyrics {
   DateTime trackChangedAtUtc = DateTime.MinValue;
   bool isActive;
   bool needLiveFallback;
+  bool lowIntensityPolling;
   volatile bool stopRequested;
   int disposed;
 
@@ -611,6 +612,24 @@ namespace AMLyrics {
     if (needLiveFallback != needed) {
      needLiveFallback = needed;
      if (needed) shouldWake = true;
+    }
+   }
+   if (shouldWake) SafeWake();
+  }
+
+  public bool IsLowIntensityPolling {
+   get {
+    lock (gate) return lowIntensityPolling;
+   }
+  }
+
+  public void SetLowIntensityPolling(bool lowIntensity) {
+   bool shouldWake = false;
+   lock (gate) {
+    if (lowIntensityPolling != lowIntensity) {
+     bool wasLowIntensity = lowIntensityPolling;
+     lowIntensityPolling = lowIntensity;
+     if (wasLowIntensity && !lowIntensity) shouldWake = true;
     }
    }
    if (shouldWake) SafeWake();
@@ -714,9 +733,11 @@ namespace AMLyrics {
    while (!stopRequested) {
     bool active;
     bool liveFallback;
+    bool lowIntensity;
     lock (gate) {
      active = isActive;
      liveFallback = needLiveFallback;
+     lowIntensity = lowIntensityPolling;
     }
 
     int delayMs;
@@ -727,7 +748,7 @@ namespace AMLyrics {
      NativeLyricsSnapshot snap = PollOnce();
      PublishSnapshot(snap);
      if (snap.Availability == NativeLyricsAvailability.Available) {
-      delayMs = liveFallback ? 150 : 500;
+      delayMs = liveFallback ? 150 : (lowIntensity ? 1500 : 500);
      } else {
       delayMs = 1200;
      }

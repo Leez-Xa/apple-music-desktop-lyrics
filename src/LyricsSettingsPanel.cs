@@ -5,9 +5,11 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
@@ -39,9 +41,20 @@ namespace AMLyrics {
 
  public sealed class LyricsSettingsPanel : Border {
   public const int PageCount = 5;
-  const double CardWidth = 668;
-  const double CardHeight = 508;
+  const double CardWidth = 620;
+  const double ContentHostWidth = 466;
   const double ShadowMargin = 20;
+  const double SidebarStepDip = 44.0;
+  static readonly Duration PillSlideDuration = new Duration(TimeSpan.FromMilliseconds(280));
+  const double PillSlideBackAmplitude = 0.22;
+  static readonly Color SwitchOffTrackColor = Color.FromRgb(0xCF, 0xD7, 0xE4);
+  static readonly Color SwitchOnTrackColor = Color.FromRgb(0x1F, 0x20, 0x25);
+  static readonly Duration SwitchThumbSlideDuration = new Duration(TimeSpan.FromMilliseconds(270));
+  static readonly Duration SwitchTrackColorDuration = new Duration(TimeSpan.FromMilliseconds(220));
+  const double SwitchThumbBackAmplitude = 0.28;
+  const double SwitchThumbOnX = 18.0;
+  const string AdaptiveWidthDefaultSubtitle = "按当前歌词收缩宽度";
+  const string AdaptiveWidthVerticalSubtitle = "仅横排模式可用";
   const string Fps120Label = "120 帧 (丝滑)";
   const string Fps60Label = "60 帧 (省电)";
 
@@ -89,15 +102,106 @@ namespace AMLyrics {
    internal ColorDialogOwner(IntPtr handle) { Handle = handle; }
   }
 
+  sealed class SlidingSegmentedGroup {
+   readonly Border container;
+   readonly Grid innerGrid;
+   readonly Border thumb;
+   readonly TranslateTransform thumbTranslate;
+   readonly Button[] buttons;
+   readonly Func<bool> canAnimate;
+   int activeIndex;
+
+   internal Border Container { get { return container; } }
+   internal TranslateTransform ThumbTranslate { get { return thumbTranslate; } }
+   internal Border Thumb { get { return thumb; } }
+
+   internal SlidingSegmentedGroup(Button[] buttons, Func<bool> canAnimate) {
+    this.buttons = buttons;
+    this.canAnimate = canAnimate;
+    thumbTranslate = new TranslateTransform();
+    thumb = new Border {
+     Background = CharcoalBrush,
+     CornerRadius = new CornerRadius(14),
+     HorizontalAlignment = HorizontalAlignment.Left,
+     VerticalAlignment = VerticalAlignment.Stretch,
+     IsHitTestVisible = false,
+     RenderTransform = thumbTranslate
+    };
+
+    UniformGrid buttonGrid = new UniformGrid { Columns = buttons.Length, Rows = 1 };
+    for (int i = 0; i < buttons.Length; i++) {
+     buttons[i].Background = Brushes.Transparent;
+     buttonGrid.Children.Add(buttons[i]);
+    }
+
+    innerGrid = new Grid();
+    innerGrid.Children.Add(thumb);
+    innerGrid.Children.Add(buttonGrid);
+    innerGrid.SizeChanged += (s, e) => SyncThumbImmediate();
+
+    container = new Border {
+     Background = PaperWhiteBrush,
+     CornerRadius = new CornerRadius(17),
+     Padding = new Thickness(3),
+     Child = innerGrid
+    };
+   }
+
+   internal void SetActiveIndex(int index, bool animate) {
+    if (index < 0 || index >= buttons.Length) return;
+    bool changed = activeIndex != index;
+    activeIndex = index;
+    for (int i = 0; i < buttons.Length; i++) {
+     bool active = i == activeIndex;
+     buttons[i].Background = Brushes.Transparent;
+     buttons[i].Foreground = active ? CloudCardBrush : BodyGrayBrush;
+     buttons[i].FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
+    }
+
+    double width = innerGrid.ActualWidth;
+    if (!IsFinite(width) || width <= 0) return;
+    double slotWidth = width / buttons.Length;
+    thumb.Width = slotWidth;
+    double targetX = activeIndex * slotWidth;
+
+    if (animate && changed && SystemParameters.ClientAreaAnimation && canAnimate != null && canAnimate()) {
+     var anim = new DoubleAnimation {
+      To = targetX,
+      Duration = PillSlideDuration,
+      EasingFunction = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = PillSlideBackAmplitude }
+     };
+     Timeline.SetDesiredFrameRate(anim, 120);
+     thumbTranslate.BeginAnimation(TranslateTransform.XProperty, anim, HandoffBehavior.SnapshotAndReplace);
+    } else {
+     thumbTranslate.BeginAnimation(TranslateTransform.XProperty, null);
+     thumbTranslate.X = targetX;
+    }
+   }
+
+   internal void SyncThumbImmediate() {
+    double width = innerGrid.ActualWidth;
+    if (!IsFinite(width) || width <= 0) return;
+    double slotWidth = width / buttons.Length;
+    thumb.Width = slotWidth;
+    thumbTranslate.BeginAnimation(TranslateTransform.XProperty, null);
+    thumbTranslate.X = activeIndex * slotWidth;
+   }
+  }
+
   readonly Window settingsWindow;
   readonly Border surface;
   readonly Button[] navButtons = new Button[PageCount];
+  readonly TranslateTransform sidebarThumbTranslate;
   readonly FrameworkElement[] pages = new FrameworkElement[PageCount];
+  readonly List<CheckBox> pillSwitches = new List<CheckBox>();
   readonly TabControl compatSectionTabs;
   readonly ComboBox compatColorPresetCombo;
   readonly ComboBox compatAnimationFpsCombo;
 
   // Page 0: 布局与显示
+  readonly SlidingSegmentedGroup lineModeGroup;
+  readonly SlidingSegmentedGroup orientationGroup;
+  readonly SlidingSegmentedGroup fontWeightGroup;
   readonly Button lineDoubleButton;
   readonly Button lineSingleButton;
   readonly Button orientHorizontalButton;
@@ -105,10 +209,15 @@ namespace AMLyrics {
   readonly Slider fontSizeSlider;
   readonly TextBlock fontSizeValueText;
   readonly ComboBox fontFamilyCombo;
-  readonly ComboBox fontWeightCombo;
+  readonly Button fontWeightLightButton;
+  readonly Button fontWeightNormalButton;
+  readonly Button fontWeightBoldButton;
   readonly Slider opacitySlider;
   readonly TextBlock opacityValueText;
   readonly CheckBox adaptiveWidthSwitch;
+  readonly DockPanel adaptiveWidthCell;
+  readonly StackPanel adaptiveWidthLabels;
+  readonly TextBlock adaptiveWidthSubtitleText;
   readonly CheckBox autoFadeSwitch;
   readonly CheckBox duetAlignmentSwitch;
   readonly CheckBox backgroundVocalsSwitch;
@@ -123,6 +232,7 @@ namespace AMLyrics {
   readonly CheckBox strokeCheckBox;
 
   // Page 2: 动效与性能
+  readonly SlidingSegmentedGroup fpsGroup;
   readonly Button fps120Button;
   readonly Button fps60Button;
   readonly CheckBox wordFloatCheckBox;
@@ -161,12 +271,19 @@ namespace AMLyrics {
   LyricsOrientation currentOrientation = LyricsOrientation.Horizontal;
   double currentVerticalHeight = LyricsDisplaySettings.DefaultVerticalHeight;
   int currentAnimationFps = 120;
+  string currentFontWeightName = "常规";
   int activePageIndex;
   bool applyingAppearance;
+  bool suppressingSwitchAppearanceNotify;
+  bool rememberedHorizontalAdaptiveWidth = true;
   bool syncingColorPreset;
   bool colorDialogOpen;
   bool disposingWindow;
   bool syncingVisibility;
+  bool syncingCompatTabs;
+  bool autoCloseOnDeactivate = true;
+  bool suppressDeactivateDismiss;
+  DateTime lastDeactivatedDismissUtc = DateTime.MinValue;
   double savedWindowLeft = double.NaN;
   double savedWindowTop = double.NaN;
   int[] customColors = new int[0];
@@ -204,8 +321,9 @@ namespace AMLyrics {
    }
    compatSectionTabs.SelectedIndex = 0;
    compatSectionTabs.SelectionChanged += (s, e) => {
+    if (syncingCompatTabs) return;
     if (e.Source == compatSectionTabs && compatSectionTabs.SelectedIndex >= 0 && compatSectionTabs.SelectedIndex < PageCount) {
-     SelectPage(compatSectionTabs.SelectedIndex);
+     SelectPage(compatSectionTabs.SelectedIndex, false);
     }
    };
 
@@ -219,10 +337,11 @@ namespace AMLyrics {
     SetAnimationFps(fps, true);
    };
 
-   // Outer Paper White Bevel surface
+   // Outer Paper White Bevel surface (content-driven adaptive height)
    surface = new Border {
-    Width = CardWidth,
-    Height = CardHeight,
+    Width = double.NaN,
+    Height = double.NaN,
+    MinWidth = CardWidth,
     Background = PaperWhiteBrush,
     CornerRadius = new CornerRadius(24),
     BorderThickness = new Thickness(0),
@@ -241,7 +360,7 @@ namespace AMLyrics {
 
    Grid shell = new Grid();
    shell.RowDefinitions.Add(new RowDefinition { Height = new GridLength(60) });
-   shell.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+   shell.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
    surface.Child = shell;
 
    // Header bar (draggable)
@@ -249,35 +368,59 @@ namespace AMLyrics {
    Grid.SetRow(headerBar, 0);
    shell.Children.Add(headerBar);
 
-   // Main split body: Left sidebar + Right content page host
+   // Main split body: Left sidebar + Right content page host (bottom margin strictly equals right margin = 20 DIP)
    Grid body = new Grid { Margin = new Thickness(16, 4, 20, 20) };
-   body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(156) });
-   body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
+   body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(104) });
+   body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
    body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-   StackPanel sidebar = new StackPanel { Orientation = Orientation.Vertical };
+   Grid sidebar = new Grid {
+    VerticalAlignment = VerticalAlignment.Top
+   };
+   sidebarThumbTranslate = new TranslateTransform();
+   Border sidebarThumb = new Border {
+    Height = 38,
+    CornerRadius = new CornerRadius(19),
+    Background = CharcoalBrush,
+    VerticalAlignment = VerticalAlignment.Top,
+    HorizontalAlignment = HorizontalAlignment.Stretch,
+    IsHitTestVisible = false,
+    RenderTransform = sidebarThumbTranslate
+   };
+   sidebar.Children.Add(sidebarThumb);
+
+   StackPanel sidebarButtons = new StackPanel {
+    Orientation = Orientation.Vertical,
+    VerticalAlignment = VerticalAlignment.Top
+   };
    for (int i = 0; i < PageCount; i++) {
     int captured = i;
-    Button nav = CreateSidebarNavButton(NavTitles[i], captured);
+    Button nav = CreateSidebarNavButton(NavTitles[i], captured, i == PageCount - 1);
     navButtons[i] = nav;
-    sidebar.Children.Add(nav);
+    sidebarButtons.Children.Add(nav);
    }
+   sidebar.Children.Add(sidebarButtons);
    Grid.SetColumn(sidebar, 0);
    body.Children.Add(sidebar);
 
-   Grid contentHost = new Grid();
+   Grid contentHost = new Grid {
+    MinWidth = ContentHostWidth,
+    VerticalAlignment = VerticalAlignment.Top
+   };
    Grid.SetColumn(contentHost, 2);
    body.Children.Add(contentHost);
 
    // Build 5 pages
    pages[0] = BuildLayoutAndDisplayPage(
+    out lineModeGroup, out orientationGroup, out fontWeightGroup,
     out lineDoubleButton, out lineSingleButton,
     out orientHorizontalButton, out orientVerticalButton,
     out fontSizeSlider, out fontSizeValueText,
-    out fontFamilyCombo, out fontWeightCombo,
+    out fontFamilyCombo,
+    out fontWeightLightButton, out fontWeightNormalButton, out fontWeightBoldButton,
     out opacitySlider, out opacityValueText,
-    out adaptiveWidthSwitch, out autoFadeSwitch,
-    out duetAlignmentSwitch, out backgroundVocalsSwitch);
+    out adaptiveWidthSwitch, out adaptiveWidthCell, out adaptiveWidthLabels, out adaptiveWidthSubtitleText,
+    out autoFadeSwitch, out duetAlignmentSwitch, out backgroundVocalsSwitch);
 
    pages[1] = BuildThemeAndColorsPage(
     out activePresetBadgeText,
@@ -285,7 +428,7 @@ namespace AMLyrics {
     out foregroundColor, out strokeColor, out strokeCheckBox);
 
    pages[2] = BuildMotionAndPerformancePage(
-    out fps120Button, out fps60Button,
+    out fpsGroup, out fps120Button, out fps60Button,
     out wordFloatCheckBox, out wordGlowCheckBox,
     out shadowCheckBox, out animateCheckBox);
 
@@ -302,6 +445,8 @@ namespace AMLyrics {
     out resetTimingButton, out statusSummaryText);
 
    for (int i = 0; i < PageCount; i++) {
+    pages[i].MaxWidth = ContentHostWidth;
+    pages[i].VerticalAlignment = VerticalAlignment.Top;
     pages[i].Visibility = i == 0 ? Visibility.Visible : Visibility.Collapsed;
     contentHost.Children.Add(pages[i]);
    }
@@ -309,7 +454,7 @@ namespace AMLyrics {
    Grid.SetRow(body, 1);
    shell.Children.Add(body);
 
-   // Independent borderless rounded WPF Window
+   // Independent borderless rounded WPF Window (adaptive height via SizeToContent)
    Grid windowRoot = new Grid {
     Background = Brushes.Transparent,
     Margin = new Thickness(ShadowMargin)
@@ -322,10 +467,13 @@ namespace AMLyrics {
     AllowsTransparency = true,
     Background = Brushes.Transparent,
     ShowInTaskbar = false,
-    Topmost = true,
+    Topmost = false,
     ResizeMode = ResizeMode.NoResize,
-    Width = CardWidth + ShadowMargin * 2,
-    Height = CardHeight + ShadowMargin * 2,
+    SizeToContent = SizeToContent.WidthAndHeight,
+    Width = double.NaN,
+    Height = double.NaN,
+    MinWidth = CardWidth + ShadowMargin * 2,
+    MaxHeight = SystemParameters.WorkArea.Height,
     WindowStartupLocation = WindowStartupLocation.Manual,
     UseLayoutRounding = true,
     SnapsToDevicePixels = true,
@@ -353,6 +501,8 @@ namespace AMLyrics {
      RaiseEvent(SettingsLocationChanged);
     }
    };
+   settingsWindow.SizeChanged += OnSettingsWindowSizeChanged;
+   settingsWindow.Deactivated += (s, e) => OnSettingsWindowDeactivated();
 
    IsVisibleChanged += (s, e) => {
     if (syncingVisibility) return;
@@ -361,8 +511,10 @@ namespace AMLyrics {
    };
 
    UpdateStrokeFieldState();
-   UpdateSegmentedVisuals();
-   UpdateSidebarVisuals();
+   UpdateAdaptiveWidthOrientationState(false);
+   UpdateSegmentedVisuals(false);
+   UpdateSidebarVisuals(false);
+   SyncAllPillSwitchesImmediate();
    SyncColorPresetSelection();
   }
 
@@ -371,11 +523,12 @@ namespace AMLyrics {
    get {
     double left = settingsWindow.IsVisible && IsFinite(settingsWindow.Left) ? settingsWindow.Left : savedWindowLeft;
     double top = settingsWindow.IsVisible && IsFinite(settingsWindow.Top) ? settingsWindow.Top : savedWindowTop;
+    Size size = GetEffectiveWindowSize();
     return new Rect(
      IsFinite(left) ? left : 0,
      IsFinite(top) ? top : 0,
-     settingsWindow.ActualWidth > 0 ? settingsWindow.ActualWidth : settingsWindow.Width,
-     settingsWindow.ActualHeight > 0 ? settingsWindow.ActualHeight : settingsWindow.Height);
+     size.Width,
+     size.Height);
    }
   }
   public double SettingsWindowLeft { get { return savedWindowLeft; } }
@@ -414,6 +567,38 @@ namespace AMLyrics {
   internal CheckBox AutoFadeSwitch { get { return autoFadeSwitch; } }
   internal CheckBox DuetAlignmentSwitch { get { return duetAlignmentSwitch; } }
   internal CheckBox BackgroundVocalsSwitch { get { return backgroundVocalsSwitch; } }
+  internal Button FontWeightLightButton { get { return fontWeightLightButton; } }
+  internal Button FontWeightNormalButton { get { return fontWeightNormalButton; } }
+  internal Button FontWeightBoldButton { get { return fontWeightBoldButton; } }
+  internal Button OrientationHorizontalButton { get { return orientHorizontalButton; } }
+  internal Button OrientationVerticalButton { get { return orientVerticalButton; } }
+  internal bool AutoCloseOnDeactivate {
+   get { return autoCloseOnDeactivate; }
+   set { autoCloseOnDeactivate = value; }
+  }
+  internal bool SuppressDeactivateDismiss {
+   get { return suppressDeactivateDismiss; }
+   set { suppressDeactivateDismiss = value; }
+  }
+
+  internal bool WasJustDismissedByDeactivate(double withinMs = 280) {
+   if (lastDeactivatedDismissUtc == DateTime.MinValue || withinMs <= 0) return false;
+   double elapsedMs = (DateTime.UtcNow - lastDeactivatedDismissUtc).TotalMilliseconds;
+   return elapsedMs >= 0 && elapsedMs <= withinMs;
+  }
+
+  internal void SimulateDeactivatedForTest() {
+   OnSettingsWindowDeactivated();
+  }
+
+  void OnSettingsWindowDeactivated() {
+   if (!autoCloseOnDeactivate || colorDialogOpen || suppressDeactivateDismiss || disposingWindow || settingsWindow == null || !settingsWindow.IsVisible) {
+    return;
+   }
+   lastDeactivatedDismissUtc = DateTime.UtcNow;
+   HideSettings();
+   RaiseEvent(DismissRequested);
+  }
 
   public void ShowSettings(Window owner = null) {
    syncingVisibility = true;
@@ -458,44 +643,61 @@ namespace AMLyrics {
   }
 
   public void SelectPage(int pageIndex) {
+   SelectPage(pageIndex, false);
+  }
+
+  public void SelectPage(int pageIndex, bool animate) {
    if (pageIndex < 0 || pageIndex >= PageCount) return;
+   bool pageChanged = activePageIndex != pageIndex;
    activePageIndex = pageIndex;
    for (int i = 0; i < PageCount; i++) {
     pages[i].Visibility = i == activePageIndex ? Visibility.Visible : Visibility.Collapsed;
    }
    if (compatSectionTabs.SelectedIndex != activePageIndex) {
-    compatSectionTabs.SelectedIndex = activePageIndex;
+    syncingCompatTabs = true;
+    try {
+     compatSectionTabs.SelectedIndex = activePageIndex;
+    } finally {
+     syncingCompatTabs = false;
+    }
    }
-   UpdateSidebarVisuals();
+   UpdateSidebarVisuals(animate && pageChanged);
+   if (settingsWindow != null && settingsWindow.IsVisible) {
+    settingsWindow.UpdateLayout();
+   }
   }
 
   public FrameworkElement GetRenderableSurface(int pageIndex = -1) {
    if (pageIndex >= 0 && pageIndex < PageCount) {
-    SelectPage(pageIndex);
+    SelectPage(pageIndex, false);
    }
-   surface.Measure(new Size(CardWidth, CardHeight));
-   surface.Arrange(new Rect(0, 0, CardWidth, CardHeight));
+   Size natural = MeasureSurfaceNaturalSize();
+   surface.Arrange(new Rect(0, 0, natural.Width, natural.Height));
+   surface.UpdateLayout();
+   SyncAllSlidingThumbsImmediate();
    surface.UpdateLayout();
    return surface;
   }
 
   public void RenderPageToPng(int pageIndex, string outputPath) {
    if (string.IsNullOrWhiteSpace(outputPath)) throw new ArgumentNullException("outputPath");
-   SelectPage(pageIndex);
+   SelectPage(pageIndex, false);
    var container = new Border {
     Background = Brushes.Transparent,
-    Padding = new Thickness(ShadowMargin),
-    Width = CardWidth + ShadowMargin * 2,
-    Height = CardHeight + ShadowMargin * 2
+    Padding = new Thickness(ShadowMargin)
    };
    var originalParent = VisualTreeHelper.GetParent(surface) as Panel;
    if (originalParent != null) originalParent.Children.Remove(surface);
    try {
     container.Child = surface;
-    container.Measure(new Size(container.Width, container.Height));
-    container.Arrange(new Rect(0, 0, container.Width, container.Height));
+    container.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+    double width = Math.Ceiling(Math.Max(CardWidth + ShadowMargin * 2, container.DesiredSize.Width));
+    double height = Math.Ceiling(Math.Max(1, container.DesiredSize.Height));
+    container.Arrange(new Rect(0, 0, width, height));
     container.UpdateLayout();
-    var bmp = new RenderTargetBitmap((int)Math.Ceiling(container.Width), (int)Math.Ceiling(container.Height), 96, 96, PixelFormats.Pbgra32);
+    SyncAllSlidingThumbsImmediate();
+    container.UpdateLayout();
+    var bmp = new RenderTargetBitmap((int)width, (int)height, 96, 96, PixelFormats.Pbgra32);
     bmp.Render(container);
     string dir = System.IO.Path.GetDirectoryName(outputPath);
     if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
@@ -522,7 +724,7 @@ namespace AMLyrics {
    LyricsDisplaySettings result = new LyricsDisplaySettings {
     FontSize = fontSizeSlider.Value,
     FontFamilyName = fontFamilyCombo.SelectedItem as string,
-    FontWeightName = fontWeightCombo.SelectedItem as string,
+    FontWeightName = currentFontWeightName,
     ColorPresetName = LyricsColorPresets.MatchPresetName(highlightStartColor.Hex, highlightEndColor.Hex, foregroundColor.Hex, strokeColor.Hex),
     HighlightStartHex = highlightStartColor.Hex,
     HighlightEndHex = highlightEndColor.Hex,
@@ -539,7 +741,7 @@ namespace AMLyrics {
     ShowRomanization = romanizationCheckBox.IsChecked == true,
     LineCountMode = currentLineCountMode,
     Orientation = currentOrientation,
-    AdaptiveWidthEnabled = adaptiveWidthSwitch.IsChecked == true,
+    AdaptiveWidthEnabled = currentOrientation == LyricsOrientation.Vertical ? rememberedHorizontalAdaptiveWidth : (adaptiveWidthSwitch.IsChecked == true),
     AutoFadeOnPauseEnabled = autoFadeSwitch.IsChecked == true,
     DuetAlignmentEnabled = duetAlignmentSwitch.IsChecked == true,
     BackgroundVocalsEnabled = backgroundVocalsSwitch.IsChecked == true,
@@ -631,21 +833,24 @@ namespace AMLyrics {
     if (wordGlowCheckBox.IsChecked != appearance.WordGlowEnabled) wordGlowCheckBox.IsChecked = appearance.WordGlowEnabled;
     if (translationCheckBox.IsChecked != appearance.ShowTranslation) translationCheckBox.IsChecked = appearance.ShowTranslation;
     if (romanizationCheckBox.IsChecked != appearance.ShowRomanization) romanizationCheckBox.IsChecked = appearance.ShowRomanization;
+    rememberedHorizontalAdaptiveWidth = appearance.AdaptiveWidthEnabled;
     if (adaptiveWidthSwitch.IsChecked != appearance.AdaptiveWidthEnabled) adaptiveWidthSwitch.IsChecked = appearance.AdaptiveWidthEnabled;
     if (autoFadeSwitch.IsChecked != appearance.AutoFadeOnPauseEnabled) autoFadeSwitch.IsChecked = appearance.AutoFadeOnPauseEnabled;
     if (duetAlignmentSwitch.IsChecked != appearance.DuetAlignmentEnabled) duetAlignmentSwitch.IsChecked = appearance.DuetAlignmentEnabled;
     if (backgroundVocalsSwitch.IsChecked != appearance.BackgroundVocalsEnabled) backgroundVocalsSwitch.IsChecked = appearance.BackgroundVocalsEnabled;
 
     UpdateStrokeFieldState();
+    UpdateAdaptiveWidthOrientationState(false);
     if (!fontFamilyCombo.Items.Contains(appearance.FontFamilyName)) {
      var families = new List<string>((IEnumerable<string>)fontFamilyCombo.ItemsSource);
      families.Add(appearance.FontFamilyName);
      fontFamilyCombo.ItemsSource = families;
     }
     SelectItem(fontFamilyCombo, appearance.FontFamilyName);
-    SelectItem(fontWeightCombo, appearance.FontWeightName);
+    currentFontWeightName = NormalizeFontWeightName(appearance.FontWeightName);
     SelectItem(compatAnimationFpsCombo, currentAnimationFps == 60 ? Fps60Label : Fps120Label);
-    UpdateSegmentedVisuals();
+    UpdateSegmentedVisuals(false);
+    SyncAllPillSwitchesImmediate();
     SyncColorPresetSelection();
    } finally {
     applyingAppearance = false;
@@ -654,24 +859,27 @@ namespace AMLyrics {
 
   void ShowSettingsInternal(Window owner) {
    if (settingsWindow == null || disposingWindow) return;
+   lastDeactivatedDismissUtc = DateTime.MinValue;
+   Rect work = SystemParameters.WorkArea;
+   if (IsFinite(work.Height) && work.Height > 0) {
+    settingsWindow.MaxHeight = work.Height;
+   }
+   Size size = GetEffectiveWindowSize();
    if (IsFinite(savedWindowLeft) && IsFinite(savedWindowTop)) {
     PositionWindowWithinWorkArea(savedWindowLeft, savedWindowTop);
    } else {
-    Rect work = SystemParameters.WorkArea;
-    double left = work.Left + (work.Width - settingsWindow.Width) / 2.0;
-    double top = work.Top + (work.Height - settingsWindow.Height) / 2.0;
+    double left = work.Left + (work.Width - size.Width) / 2.0;
+    double top = work.Top + (work.Height - size.Height) / 2.0;
     PositionWindowWithinWorkArea(left, top);
    }
-   if (owner != null && owner.IsVisible) {
-    try { settingsWindow.Owner = owner; } catch { }
-   }
+   settingsWindow.Topmost = false;
    if (!settingsWindow.IsVisible) {
     settingsWindow.Show();
    }
    if (settingsWindow.WindowState == WindowState.Minimized) {
     settingsWindow.WindowState = WindowState.Normal;
    }
-   settingsWindow.Topmost = true;
+   settingsWindow.Topmost = false;
    try { settingsWindow.Activate(); } catch { }
   }
 
@@ -682,11 +890,44 @@ namespace AMLyrics {
    }
   }
 
+  Size MeasureSurfaceNaturalSize() {
+   surface.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+   double w = IsFinite(surface.DesiredSize.Width) && surface.DesiredSize.Width > 0 ? Math.Max(CardWidth, surface.DesiredSize.Width) : CardWidth;
+   double h = IsFinite(surface.DesiredSize.Height) && surface.DesiredSize.Height > 0 ? surface.DesiredSize.Height : 360;
+   return new Size(Math.Ceiling(w), Math.Ceiling(h));
+  }
+
+  Size GetEffectiveWindowSize() {
+   if (settingsWindow != null && settingsWindow.IsVisible &&
+    IsFinite(settingsWindow.ActualWidth) && settingsWindow.ActualWidth > 0 &&
+    IsFinite(settingsWindow.ActualHeight) && settingsWindow.ActualHeight > 0) {
+    return new Size(settingsWindow.ActualWidth, settingsWindow.ActualHeight);
+   }
+   Size surfaceSize = MeasureSurfaceNaturalSize();
+   return new Size(surfaceSize.Width + ShadowMargin * 2, surfaceSize.Height + ShadowMargin * 2);
+  }
+
+  void OnSettingsWindowSizeChanged(object sender, SizeChangedEventArgs e) {
+   if (settingsWindow == null || disposingWindow || !settingsWindow.IsVisible) return;
+   double currentLeft = IsFinite(settingsWindow.Left) ? settingsWindow.Left : savedWindowLeft;
+   double currentTop = IsFinite(settingsWindow.Top) ? settingsWindow.Top : savedWindowTop;
+   if (!IsFinite(currentLeft) || !IsFinite(currentTop)) return;
+   Size size = GetEffectiveWindowSize();
+   Rect work = SystemParameters.WorkArea;
+   bool outOfBounds =
+    currentLeft < work.Left ||
+    currentTop < work.Top ||
+    (currentLeft + size.Width) > work.Right ||
+    (currentTop + size.Height) > work.Bottom;
+   if (outOfBounds) {
+    PositionWindowWithinWorkArea(currentLeft, currentTop);
+   }
+  }
+
   void PositionWindowWithinWorkArea(double desiredLeft, double desiredTop) {
    Rect work = SystemParameters.WorkArea;
-   double w = settingsWindow.Width;
-   double h = settingsWindow.Height;
-   Rect clamped = LyricsWindowGeometry.KeepVisible(new Rect(desiredLeft, desiredTop, w, h), work, 0);
+   Size size = GetEffectiveWindowSize();
+   Rect clamped = LyricsWindowGeometry.KeepVisible(new Rect(desiredLeft, desiredTop, size.Width, size.Height), work, 0);
    settingsWindow.Left = clamped.Left;
    settingsWindow.Top = clamped.Top;
    savedWindowLeft = clamped.Left;
@@ -822,42 +1063,58 @@ namespace AMLyrics {
    };
   }
 
-  Button CreateSidebarNavButton(string label, int pageIndex) {
+  Button CreateSidebarNavButton(string label, int pageIndex, bool isLast) {
    Button btn = new Button {
     Content = label,
     Height = 38,
-    Margin = new Thickness(0, 0, 0, 6),
-    Padding = new Thickness(16, 0, 14, 0),
-    HorizontalContentAlignment = HorizontalAlignment.Left,
+    Margin = new Thickness(0, 0, 0, isLast ? 0 : 6),
+    Padding = new Thickness(12, 0, 12, 0),
+    HorizontalContentAlignment = HorizontalAlignment.Center,
     VerticalContentAlignment = VerticalAlignment.Center,
     FontSize = 13.5,
     Cursor = Cursors.Hand,
     Style = CreateSidebarPillStyle()
    };
    AutomationProperties.SetName(btn, label + "设置页");
-   btn.Click += (s, e) => SelectPage(pageIndex);
+   btn.Click += (s, e) => SelectPage(pageIndex, true);
    return btn;
   }
 
-  void UpdateSidebarVisuals() {
+  void UpdateSidebarVisuals(bool animate) {
    for (int i = 0; i < PageCount; i++) {
     bool active = i == activePageIndex;
-    navButtons[i].Background = active ? CharcoalBrush : Brushes.Transparent;
+    navButtons[i].Background = Brushes.Transparent;
     navButtons[i].Foreground = active ? CloudCardBrush : BodyGrayBrush;
     navButtons[i].FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
     navButtons[i].Tag = active ? "active" : null;
+   }
+   if (sidebarThumbTranslate == null) return;
+   double targetY = activePageIndex * SidebarStepDip;
+   if (animate && SystemParameters.ClientAreaAnimation && settingsWindow != null && settingsWindow.IsVisible) {
+    var anim = new DoubleAnimation {
+     To = targetY,
+     Duration = PillSlideDuration,
+     EasingFunction = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = PillSlideBackAmplitude }
+    };
+    Timeline.SetDesiredFrameRate(anim, 120);
+    sidebarThumbTranslate.BeginAnimation(TranslateTransform.YProperty, anim, HandoffBehavior.SnapshotAndReplace);
+   } else {
+    sidebarThumbTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+    sidebarThumbTranslate.Y = targetY;
    }
   }
 
   // Page 0: 布局与显示
   FrameworkElement BuildLayoutAndDisplayPage(
+   out SlidingSegmentedGroup lineGroup, out SlidingSegmentedGroup orientGroup, out SlidingSegmentedGroup weightGroup,
    out Button doubleBtn, out Button singleBtn,
    out Button horizBtn, out Button vertBtn,
    out Slider sizeSlider, out TextBlock sizeValue,
-   out ComboBox familyCombo, out ComboBox weightCombo,
+   out ComboBox familyCombo,
+   out Button weightLightBtn, out Button weightNormalBtn, out Button weightBoldBtn,
    out Slider bgSlider, out TextBlock bgValue,
-   out CheckBox adaptiveSwitch, out CheckBox fadeSwitch,
-   out CheckBox duetSwitch, out CheckBox bgVocalsSwitch) {
+   out CheckBox adaptiveSwitch, out DockPanel adaptiveCell, out StackPanel adaptiveLabels, out TextBlock adaptiveSubtitle,
+   out CheckBox fadeSwitch, out CheckBox duetSwitch, out CheckBox bgVocalsSwitch) {
 
    StackPanel page = new StackPanel { Orientation = Orientation.Vertical };
 
@@ -870,19 +1127,19 @@ namespace AMLyrics {
 
    StackPanel lineCol = new StackPanel();
    lineCol.Children.Add(MakeCardLabel("显示行数", new Thickness(0, 0, 0, 6)));
-   Border lineSeg = CreateSegmentedPair("双行", "单行", "双行歌词模式", "单行歌词模式", out doubleBtn, out singleBtn,
+   lineGroup = CreateSegmentedPair("双行", "单行", "双行歌词模式", "单行歌词模式", out doubleBtn, out singleBtn,
     () => SetLineCountMode(LyricsLineCountMode.Double, true),
     () => SetLineCountMode(LyricsLineCountMode.Single, true));
-   lineCol.Children.Add(lineSeg);
+   lineCol.Children.Add(lineGroup.Container);
    Grid.SetColumn(lineCol, 0);
    modeGrid.Children.Add(lineCol);
 
    StackPanel orientCol = new StackPanel();
    orientCol.Children.Add(MakeCardLabel("排版方向", new Thickness(0, 0, 0, 6)));
-   Border orientSeg = CreateSegmentedPair("横排", "竖排", "横排歌词模式", "竖排歌词模式", out horizBtn, out vertBtn,
+   orientGroup = CreateSegmentedPair("横排", "竖排", "横排歌词模式", "竖排歌词模式", out horizBtn, out vertBtn,
     () => SetOrientation(LyricsOrientation.Horizontal, true),
     () => SetOrientation(LyricsOrientation.Vertical, true));
-   orientCol.Children.Add(orientSeg);
+   orientCol.Children.Add(orientGroup.Container);
    Grid.SetColumn(orientCol, 2);
    modeGrid.Children.Add(orientCol);
 
@@ -953,7 +1210,22 @@ namespace AMLyrics {
    fontRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
    fontRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
    familyCombo = CreateInlineComboBox(fontRow, 0, "字体", new[] { "Segoe UI", "Microsoft YaHei UI", "微软雅黑", "等线" }, "歌词字体样式", 40);
-   weightCombo = CreateInlineComboBox(fontRow, 2, "字重", new[] { "常规", "半粗", "粗体" }, "歌词字体粗细", 40);
+   Grid weightCell = new Grid();
+   weightCell.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(40) });
+   weightCell.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+   weightCell.Children.Add(MakeCardLabel("字重", new Thickness(0)));
+   weightGroup = CreateSegmentedTriple(
+    "细体", "常规", "粗体",
+    "细体字重", "常规字重", "粗体字重",
+    out weightLightBtn, out weightNormalBtn, out weightBoldBtn,
+    () => SetFontWeightName("细体", true),
+    () => SetFontWeightName("常规", true),
+    () => SetFontWeightName("粗体", true));
+   weightGroup.Container.VerticalAlignment = VerticalAlignment.Center;
+   Grid.SetColumn(weightGroup.Container, 1);
+   weightCell.Children.Add(weightGroup.Container);
+   Grid.SetColumn(weightCell, 2);
+   fontRow.Children.Add(weightCell);
    typoContent.Children.Add(fontRow);
 
    // Background opacity row
@@ -1006,7 +1278,17 @@ namespace AMLyrics {
    switchGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(10) });
    switchGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-   adaptiveSwitch = AddCompactSwitchCell(switchGrid, 0, 0, "Pure Mode 自适应宽度", "按当前歌词收缩宽度", true, "Pure Mode 自适应宽度");
+   adaptiveSwitch = AddCompactSwitchCell(switchGrid, 0, 0, "Pure Mode 自适应宽度", AdaptiveWidthDefaultSubtitle, true, "Pure Mode 自适应宽度", out adaptiveCell, out adaptiveLabels, out adaptiveSubtitle);
+   adaptiveSwitch.Checked += (s, e) => {
+    if (!applyingAppearance && !suppressingSwitchAppearanceNotify && currentOrientation != LyricsOrientation.Vertical) {
+     rememberedHorizontalAdaptiveWidth = true;
+    }
+   };
+   adaptiveSwitch.Unchecked += (s, e) => {
+    if (!applyingAppearance && !suppressingSwitchAppearanceNotify && currentOrientation != LyricsOrientation.Vertical) {
+     rememberedHorizontalAdaptiveWidth = false;
+    }
+   };
    fadeSwitch = AddCompactSwitchCell(switchGrid, 0, 2, "暂停 5 秒自动淡出", "恢复播放立即显现", true, "暂停 5 秒自动淡出");
    duetSwitch = AddCompactSwitchCell(switchGrid, 2, 0, "对唱左右分轨", "区分主唱与对唱位置", true, "对唱左右分轨");
    bgVocalsSwitch = AddCompactSwitchCell(switchGrid, 2, 2, "背景和声轻量化", "独立轻柔呈现和声", true, "背景和声轻量化");
@@ -1166,7 +1448,7 @@ namespace AMLyrics {
 
   // Page 2: 动效与性能
   FrameworkElement BuildMotionAndPerformancePage(
-   out Button fps120Btn, out Button fps60Btn,
+   out SlidingSegmentedGroup fpsSegGroup, out Button fps120Btn, out Button fps60Btn,
    out CheckBox floatSwitch, out CheckBox glowSwitch,
    out CheckBox shadowSwitch, out CheckBox longLineSwitch) {
 
@@ -1174,12 +1456,12 @@ namespace AMLyrics {
 
    // Card 1: 动效帧率
    DockPanel fpsRow = new DockPanel { LastChildFill = true };
-   Border fpsSeg = CreateSegmentedPair("120 帧 · 丝滑", "60 帧 · 省电", "120 帧丝滑模式", "60 帧省电模式", out fps120Btn, out fps60Btn,
+   fpsSegGroup = CreateSegmentedPair("120 帧 · 丝滑", "60 帧 · 省电", "120 帧丝滑模式", "60 帧省电模式", out fps120Btn, out fps60Btn,
     () => SetAnimationFps(120, true),
     () => SetAnimationFps(60, true));
-   fpsSeg.Width = 210;
-   DockPanel.SetDock(fpsSeg, Dock.Right);
-   fpsRow.Children.Add(fpsSeg);
+   fpsSegGroup.Container.Width = 210;
+   DockPanel.SetDock(fpsSegGroup.Container, Dock.Right);
+   fpsRow.Children.Add(fpsSegGroup.Container);
 
    StackPanel fpsMeta = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
    fpsMeta.Children.Add(MakeCardLabel("动效帧率", new Thickness(0, 0, 0, 2)));
@@ -1428,19 +1710,21 @@ namespace AMLyrics {
    };
   }
 
-  Border CreateSegmentedPair(string firstLabel, string secondLabel, string firstName, string secondName, out Button firstBtn, out Button secondBtn, Action onFirst, Action onSecond) {
-   Border container = new Border {
-    Background = PaperWhiteBrush,
-    CornerRadius = new CornerRadius(17),
-    Padding = new Thickness(3)
-   };
-   UniformGrid grid = new UniformGrid { Columns = 2, Rows = 1 };
+  SlidingSegmentedGroup CreateSegmentedPair(string firstLabel, string secondLabel, string firstName, string secondName, out Button firstBtn, out Button secondBtn, Action onFirst, Action onSecond) {
    firstBtn = CreateSegmentButton(firstLabel, firstName, onFirst);
    secondBtn = CreateSegmentButton(secondLabel, secondName, onSecond);
-   grid.Children.Add(firstBtn);
-   grid.Children.Add(secondBtn);
-   container.Child = grid;
-   return container;
+   return new SlidingSegmentedGroup(new[] { firstBtn, secondBtn }, () => settingsWindow != null && settingsWindow.IsVisible);
+  }
+
+  SlidingSegmentedGroup CreateSegmentedTriple(
+   string firstLabel, string secondLabel, string thirdLabel,
+   string firstName, string secondName, string thirdName,
+   out Button firstBtn, out Button secondBtn, out Button thirdBtn,
+   Action onFirst, Action onSecond, Action onThird) {
+   firstBtn = CreateSegmentButton(firstLabel, firstName, onFirst);
+   secondBtn = CreateSegmentButton(secondLabel, secondName, onSecond);
+   thirdBtn = CreateSegmentButton(thirdLabel, thirdName, onThird);
+   return new SlidingSegmentedGroup(new[] { firstBtn, secondBtn, thirdBtn }, () => settingsWindow != null && settingsWindow.IsVisible);
   }
 
   Button CreateSegmentButton(string label, string accessibleName, Action onClick) {
@@ -1459,15 +1743,36 @@ namespace AMLyrics {
   void SetLineCountMode(LyricsLineCountMode mode, bool notify) {
    if (currentLineCountMode == mode) return;
    currentLineCountMode = mode;
-   UpdateSegmentedVisuals();
+   if (lineModeGroup != null) lineModeGroup.SetActiveIndex(currentLineCountMode == LyricsLineCountMode.Single ? 1 : 0, notify);
    if (notify) RaiseAppearanceChanged();
   }
 
   void SetOrientation(LyricsOrientation orientation, bool notify) {
    if (currentOrientation == orientation) return;
    currentOrientation = orientation;
-   UpdateSegmentedVisuals();
+   if (orientationGroup != null) orientationGroup.SetActiveIndex(currentOrientation == LyricsOrientation.Vertical ? 1 : 0, notify);
+   UpdateAdaptiveWidthOrientationState(notify);
    if (notify) RaiseAppearanceChanged();
+  }
+
+  void SetFontWeightName(string weightName, bool notify) {
+   string normalized = NormalizeFontWeightName(weightName);
+   if (string.Equals(currentFontWeightName, normalized, StringComparison.Ordinal)) return;
+   currentFontWeightName = normalized;
+   if (fontWeightGroup != null) fontWeightGroup.SetActiveIndex(FontWeightToSegmentIndex(currentFontWeightName), notify);
+   if (notify) RaiseAppearanceChanged();
+  }
+
+  static int FontWeightToSegmentIndex(string weightName) {
+   if (string.Equals(weightName, "细体", StringComparison.Ordinal)) return 0;
+   if (string.Equals(weightName, "粗体", StringComparison.Ordinal)) return 2;
+   return 1;
+  }
+
+  static string NormalizeFontWeightName(string value) {
+   if (string.Equals(value, "细体", StringComparison.Ordinal)) return "细体";
+   if (string.Equals(value, "粗体", StringComparison.Ordinal) || string.Equals(value, "半粗", StringComparison.Ordinal)) return "粗体";
+   return "常规";
   }
 
   void SetAnimationFps(int fps, bool notify) {
@@ -1480,37 +1785,77 @@ namespace AMLyrics {
    } finally {
     applyingAppearance = false;
    }
-   UpdateSegmentedVisuals();
+   if (fpsGroup != null) fpsGroup.SetActiveIndex(currentAnimationFps == 60 ? 1 : 0, notify);
    if (notify) RaiseAppearanceChanged();
   }
 
-  void UpdateSegmentedVisuals() {
-   ApplySegmentActiveState(lineDoubleButton, currentLineCountMode == LyricsLineCountMode.Double);
-   ApplySegmentActiveState(lineSingleButton, currentLineCountMode == LyricsLineCountMode.Single);
-   ApplySegmentActiveState(orientHorizontalButton, currentOrientation == LyricsOrientation.Horizontal);
-   ApplySegmentActiveState(orientVerticalButton, currentOrientation == LyricsOrientation.Vertical);
-   ApplySegmentActiveState(fps120Button, currentAnimationFps != 60);
-   ApplySegmentActiveState(fps60Button, currentAnimationFps == 60);
+  void UpdateSegmentedVisuals(bool animate) {
+   if (lineModeGroup != null) lineModeGroup.SetActiveIndex(currentLineCountMode == LyricsLineCountMode.Single ? 1 : 0, animate);
+   if (orientationGroup != null) orientationGroup.SetActiveIndex(currentOrientation == LyricsOrientation.Vertical ? 1 : 0, animate);
+   if (fontWeightGroup != null) fontWeightGroup.SetActiveIndex(FontWeightToSegmentIndex(currentFontWeightName), animate);
+   if (fpsGroup != null) fpsGroup.SetActiveIndex(currentAnimationFps == 60 ? 1 : 0, animate);
   }
 
-  static void ApplySegmentActiveState(Button btn, bool active) {
-   if (btn == null) return;
-   btn.Background = active ? CharcoalBrush : Brushes.Transparent;
-   btn.Foreground = active ? CloudCardBrush : BodyGrayBrush;
-   btn.FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
+  void SyncAllSlidingThumbsImmediate() {
+   if (lineModeGroup != null) lineModeGroup.SyncThumbImmediate();
+   if (orientationGroup != null) orientationGroup.SyncThumbImmediate();
+   if (fontWeightGroup != null) fontWeightGroup.SyncThumbImmediate();
+   if (fpsGroup != null) fpsGroup.SyncThumbImmediate();
+   if (sidebarThumbTranslate != null) {
+    sidebarThumbTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+    sidebarThumbTranslate.Y = activePageIndex * SidebarStepDip;
+   }
+   SyncAllPillSwitchesImmediate();
+  }
+
+  void UpdateAdaptiveWidthOrientationState(bool animateSwitch) {
+   if (adaptiveWidthSwitch == null) return;
+   bool isVertical = currentOrientation == LyricsOrientation.Vertical;
+   bool targetChecked = isVertical ? false : rememberedHorizontalAdaptiveWidth;
+   if (adaptiveWidthSwitch.IsChecked != targetChecked) {
+    bool prevSuppress = suppressingSwitchAppearanceNotify;
+    bool prevApplying = applyingAppearance;
+    suppressingSwitchAppearanceNotify = true;
+    if (!animateSwitch) applyingAppearance = true;
+    try {
+     adaptiveWidthSwitch.IsChecked = targetChecked;
+    } finally {
+     applyingAppearance = prevApplying;
+     suppressingSwitchAppearanceNotify = prevSuppress;
+    }
+   }
+   if (isVertical) {
+    adaptiveWidthSwitch.IsEnabled = false;
+    if (adaptiveWidthLabels != null) adaptiveWidthLabels.Opacity = 0.48;
+    if (adaptiveWidthCell != null) adaptiveWidthCell.ToolTip = AdaptiveWidthVerticalSubtitle;
+    if (adaptiveWidthSubtitleText != null) adaptiveWidthSubtitleText.Text = AdaptiveWidthVerticalSubtitle;
+   } else {
+    adaptiveWidthSwitch.IsEnabled = true;
+    if (adaptiveWidthLabels != null) adaptiveWidthLabels.Opacity = 1.0;
+    if (adaptiveWidthCell != null) adaptiveWidthCell.ToolTip = null;
+    if (adaptiveWidthSubtitleText != null) adaptiveWidthSubtitleText.Text = AdaptiveWidthDefaultSubtitle;
+   }
   }
 
   CheckBox AddCompactSwitchCell(Grid grid, int row, int column, string title, string subtitle, bool defaultValue, string accessibleName) {
-   DockPanel cell = new DockPanel { LastChildFill = true };
+   DockPanel ignoredCell;
+   StackPanel ignoredLabels;
+   TextBlock ignoredSubtitle;
+   return AddCompactSwitchCell(grid, row, column, title, subtitle, defaultValue, accessibleName, out ignoredCell, out ignoredLabels, out ignoredSubtitle);
+  }
+
+  CheckBox AddCompactSwitchCell(Grid grid, int row, int column, string title, string subtitle, bool defaultValue, string accessibleName, out DockPanel cell, out StackPanel labels, out TextBlock subtitleBlock) {
+   cell = new DockPanel { LastChildFill = true };
    CheckBox sw = CreatePillSwitch(defaultValue, accessibleName);
    sw.Checked += (s, e) => RaiseAppearanceChanged();
    sw.Unchecked += (s, e) => RaiseAppearanceChanged();
    DockPanel.SetDock(sw, Dock.Right);
    cell.Children.Add(sw);
 
-   StackPanel labels = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
+   labels = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
    labels.Children.Add(new TextBlock { Text = title, FontSize = 12.5, FontWeight = FontWeights.SemiBold, Foreground = InkBrush });
-   labels.Children.Add(new TextBlock { Text = subtitle, FontSize = 11, Foreground = BodyGrayBrush });
+   subtitleBlock = new TextBlock { Text = subtitle, FontSize = 11, Foreground = BodyGrayBrush };
+   labels.Children.Add(subtitleBlock);
    cell.Children.Add(labels);
 
    Grid.SetRow(cell, row);
@@ -1547,7 +1892,81 @@ namespace AMLyrics {
     Style = CreateBevelPillSwitchStyle()
    };
    AutomationProperties.SetName(sw, accessibleName);
+   pillSwitches.Add(sw);
+   sw.Loaded += (s, e) => SyncPillSwitchVisual(sw, false);
+   sw.Checked += (s, e) => SyncPillSwitchVisual(sw, !applyingAppearance);
+   sw.Unchecked += (s, e) => SyncPillSwitchVisual(sw, !applyingAppearance);
    return sw;
+  }
+
+  static bool EnsurePillSwitchParts(CheckBox sw, out Border track, out SolidColorBrush trackBrush, out TranslateTransform thumbTranslate) {
+   track = null;
+   trackBrush = null;
+   thumbTranslate = null;
+   if (sw == null) return false;
+   if (sw.Template == null) return false;
+   track = sw.Template.FindName("track", sw) as Border;
+   if (track == null) {
+    sw.ApplyTemplate();
+    track = sw.Template.FindName("track", sw) as Border;
+   }
+   Border thumb = sw.Template.FindName("thumb", sw) as Border;
+   if (track == null || thumb == null) return false;
+
+   trackBrush = track.Background as SolidColorBrush;
+   if (trackBrush == null || trackBrush.IsFrozen) {
+    Color c = trackBrush != null ? trackBrush.Color : SwitchOffTrackColor;
+    trackBrush = new SolidColorBrush(c);
+    track.Background = trackBrush;
+   }
+
+   thumbTranslate = thumb.RenderTransform as TranslateTransform;
+   if (thumbTranslate == null || thumbTranslate.IsFrozen) {
+    thumbTranslate = new TranslateTransform();
+    thumb.RenderTransform = thumbTranslate;
+   }
+   return true;
+  }
+
+  void SyncPillSwitchVisual(CheckBox sw, bool animate) {
+   if (sw == null) return;
+   Border track;
+   SolidColorBrush trackBrush;
+   TranslateTransform thumbTranslate;
+   if (!EnsurePillSwitchParts(sw, out track, out trackBrush, out thumbTranslate)) return;
+
+   bool isOn = sw.IsChecked == true;
+   double targetX = isOn ? SwitchThumbOnX : 0.0;
+   Color targetColor = isOn ? SwitchOnTrackColor : SwitchOffTrackColor;
+
+   if (animate && !applyingAppearance && SystemParameters.ClientAreaAnimation && settingsWindow != null && settingsWindow.IsVisible) {
+    var xAnim = new DoubleAnimation {
+     To = targetX,
+     Duration = SwitchThumbSlideDuration,
+     EasingFunction = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = SwitchThumbBackAmplitude }
+    };
+    Timeline.SetDesiredFrameRate(xAnim, 120);
+    thumbTranslate.BeginAnimation(TranslateTransform.XProperty, xAnim, HandoffBehavior.SnapshotAndReplace);
+
+    var colorAnim = new ColorAnimation {
+     To = targetColor,
+     Duration = SwitchTrackColorDuration,
+     EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+    };
+    Timeline.SetDesiredFrameRate(colorAnim, 120);
+    trackBrush.BeginAnimation(SolidColorBrush.ColorProperty, colorAnim, HandoffBehavior.SnapshotAndReplace);
+   } else {
+    thumbTranslate.BeginAnimation(TranslateTransform.XProperty, null);
+    thumbTranslate.X = targetX;
+    trackBrush.BeginAnimation(SolidColorBrush.ColorProperty, null);
+    trackBrush.Color = targetColor;
+   }
+  }
+
+  void SyncAllPillSwitchesImmediate() {
+   for (int i = 0; i < pillSwitches.Count; i++) {
+    SyncPillSwitchVisual(pillSwitches[i], false);
+   }
   }
 
   CheckBox CreateCheckboxControl(string label, bool value, string accessibleName) {
@@ -1963,6 +2382,7 @@ namespace AMLyrics {
 
   static Style CreateBevelPillSwitchStyle() {
    Style style = new Style(typeof(CheckBox));
+   style.Setters.Add(new Setter(FrameworkElement.FocusVisualStyleProperty, null));
    ControlTemplate tpl = new ControlTemplate(typeof(CheckBox));
 
    FrameworkElementFactory track = new FrameworkElementFactory(typeof(Border));
@@ -1970,7 +2390,7 @@ namespace AMLyrics {
    track.SetValue(FrameworkElement.WidthProperty, 40.0);
    track.SetValue(FrameworkElement.HeightProperty, 22.0);
    track.SetValue(Border.CornerRadiusProperty, new CornerRadius(11));
-   track.SetValue(Border.BackgroundProperty, SwitchOffTrackBrush);
+   track.SetValue(Border.BackgroundProperty, new SolidColorBrush(SwitchOffTrackColor));
 
    FrameworkElementFactory thumb = new FrameworkElementFactory(typeof(Border));
    thumb.Name = "thumb";
@@ -1980,15 +2400,11 @@ namespace AMLyrics {
    thumb.SetValue(Border.BackgroundProperty, PaperWhiteBrush);
    thumb.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Left);
    thumb.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
-   thumb.SetValue(FrameworkElement.MarginProperty, new Thickness(3, 0, 3, 0));
+   thumb.SetValue(FrameworkElement.MarginProperty, new Thickness(3, 0, 0, 0));
+   thumb.SetValue(UIElement.RenderTransformProperty, new TranslateTransform(0, 0));
    track.AppendChild(thumb);
 
    tpl.VisualTree = track;
-
-   Trigger checkedTrigger = new Trigger { Property = ToggleButton.IsCheckedProperty, Value = true };
-   checkedTrigger.Setters.Add(new Setter(Border.BackgroundProperty, CharcoalBrush, "track"));
-   checkedTrigger.Setters.Add(new Setter(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Right, "thumb"));
-   tpl.Triggers.Add(checkedTrigger);
 
    Trigger disabledTrigger = new Trigger { Property = UIElement.IsEnabledProperty, Value = false };
    disabledTrigger.Setters.Add(new Setter(UIElement.OpacityProperty, 0.5, "track"));
@@ -2076,30 +2492,217 @@ namespace AMLyrics {
    style.Setters.Add(new Setter(Control.ForegroundProperty, InkBrush));
    style.Setters.Add(new Setter(Control.BorderBrushProperty, SubtleBorderBrush));
    style.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(1)));
-   style.Setters.Add(new Setter(Control.PaddingProperty, new Thickness(8, 4, 8, 4)));
+   style.Setters.Add(new Setter(Control.FontSizeProperty, 12.5));
+   style.Setters.Add(new Setter(Control.PaddingProperty, new Thickness(12, 0, 28, 0)));
+   style.Setters.Add(new Setter(Control.VerticalContentAlignmentProperty, VerticalAlignment.Center));
+   style.Setters.Add(new Setter(Control.HorizontalContentAlignmentProperty, HorizontalAlignment.Left));
+   style.Setters.Add(new Setter(FrameworkElement.HeightProperty, 30.0));
+   style.Setters.Add(new Setter(FrameworkElement.CursorProperty, Cursors.Hand));
+   style.Setters.Add(new Setter(FrameworkElement.FocusVisualStyleProperty, null));
+   style.Setters.Add(new Setter(FrameworkElement.SnapsToDevicePixelsProperty, true));
+   style.Setters.Add(new Setter(ScrollViewer.CanContentScrollProperty, true));
+
+   // Full pill trigger (CornerRadius = 15, height = 30) with clean vector chevron
+   ControlTemplate toggleTpl = new ControlTemplate(typeof(ToggleButton));
+   FrameworkElementFactory chrome = new FrameworkElementFactory(typeof(Border));
+   chrome.Name = "chrome";
+   chrome.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
+   chrome.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(Control.BorderBrushProperty));
+   chrome.SetValue(Border.BorderThicknessProperty, new TemplateBindingExtension(Control.BorderThicknessProperty));
+   chrome.SetValue(Border.CornerRadiusProperty, new CornerRadius(15));
+   chrome.SetValue(FrameworkElement.SnapsToDevicePixelsProperty, true);
+
+   FrameworkElementFactory chromeGrid = new FrameworkElementFactory(typeof(Grid));
+   FrameworkElementFactory leftCol = new FrameworkElementFactory(typeof(ColumnDefinition));
+   leftCol.SetValue(ColumnDefinition.WidthProperty, new GridLength(1, GridUnitType.Star));
+   FrameworkElementFactory rightCol = new FrameworkElementFactory(typeof(ColumnDefinition));
+   rightCol.SetValue(ColumnDefinition.WidthProperty, new GridLength(28));
+   chromeGrid.AppendChild(leftCol);
+   chromeGrid.AppendChild(rightCol);
+
+   Geometry chevronGeo = Geometry.Parse("M 0,0 L 4,4 L 8,0");
+   chevronGeo.Freeze();
+   FrameworkElementFactory arrow = new FrameworkElementFactory(typeof(System.Windows.Shapes.Path));
+   arrow.Name = "arrow";
+   arrow.SetValue(Grid.ColumnProperty, 1);
+   arrow.SetValue(System.Windows.Shapes.Path.DataProperty, chevronGeo);
+   arrow.SetValue(Shape.StrokeProperty, BodyGrayBrush);
+   arrow.SetValue(Shape.StrokeThicknessProperty, 1.6);
+   arrow.SetValue(Shape.StrokeStartLineCapProperty, PenLineCap.Round);
+   arrow.SetValue(Shape.StrokeEndLineCapProperty, PenLineCap.Round);
+   arrow.SetValue(Shape.StrokeLineJoinProperty, PenLineJoin.Round);
+   arrow.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+   arrow.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+   chromeGrid.AppendChild(arrow);
+
+   chrome.AppendChild(chromeGrid);
+   toggleTpl.VisualTree = chrome;
+
+   Trigger toggleHover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+   toggleHover.Setters.Add(new Setter(Shape.StrokeProperty, InkBrush, "arrow"));
+   toggleTpl.Triggers.Add(toggleHover);
+
+   Trigger toggleOpen = new Trigger { Property = ToggleButton.IsCheckedProperty, Value = true };
+   toggleOpen.Setters.Add(new Setter(Shape.StrokeProperty, InkBrush, "arrow"));
+   toggleTpl.Triggers.Add(toggleOpen);
+
+   ControlTemplate tpl = new ControlTemplate(typeof(ComboBox));
+   FrameworkElementFactory root = new FrameworkElementFactory(typeof(Grid));
+   root.SetValue(FrameworkElement.SnapsToDevicePixelsProperty, true);
+
+   FrameworkElementFactory toggleBtn = new FrameworkElementFactory(typeof(ToggleButton));
+   toggleBtn.Name = "ToggleButton";
+   toggleBtn.SetValue(Control.TemplateProperty, toggleTpl);
+   toggleBtn.SetValue(UIElement.FocusableProperty, false);
+   toggleBtn.SetValue(ButtonBase.ClickModeProperty, ClickMode.Press);
+   toggleBtn.SetValue(Control.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
+   toggleBtn.SetValue(Control.BorderBrushProperty, new TemplateBindingExtension(Control.BorderBrushProperty));
+   toggleBtn.SetValue(Control.BorderThicknessProperty, new TemplateBindingExtension(Control.BorderThicknessProperty));
+   Binding isDropDownBinding = new Binding("IsDropDownOpen");
+   isDropDownBinding.Mode = BindingMode.TwoWay;
+   isDropDownBinding.RelativeSource = new RelativeSource(RelativeSourceMode.TemplatedParent);
+   toggleBtn.SetBinding(ToggleButton.IsCheckedProperty, isDropDownBinding);
+   root.AppendChild(toggleBtn);
+
+   FrameworkElementFactory contentSite = new FrameworkElementFactory(typeof(ContentPresenter));
+   contentSite.Name = "ContentSite";
+   contentSite.SetValue(UIElement.IsHitTestVisibleProperty, false);
+   contentSite.SetValue(UIElement.ClipToBoundsProperty, true);
+   contentSite.SetValue(ContentPresenter.ContentProperty, new TemplateBindingExtension(ComboBox.SelectionBoxItemProperty));
+   contentSite.SetValue(ContentPresenter.ContentTemplateProperty, new TemplateBindingExtension(ComboBox.SelectionBoxItemTemplateProperty));
+   contentSite.SetValue(ContentPresenter.ContentTemplateSelectorProperty, new TemplateBindingExtension(ComboBox.ItemTemplateSelectorProperty));
+   contentSite.SetValue(FrameworkElement.MarginProperty, new TemplateBindingExtension(Control.PaddingProperty));
+   contentSite.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+   contentSite.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Stretch);
+   root.AppendChild(contentSite);
+
+   // Transparent rounded Popup hosting Paper White CornerRadius 14 dropdown menu with soft shadow
+   FrameworkElementFactory popup = new FrameworkElementFactory(typeof(Popup));
+   popup.Name = "Popup";
+   popup.SetValue(Popup.PlacementProperty, PlacementMode.Bottom);
+   popup.SetValue(Popup.HorizontalOffsetProperty, -8.0);
+   popup.SetValue(Popup.VerticalOffsetProperty, 2.0);
+   popup.SetValue(Popup.AllowsTransparencyProperty, true);
+   popup.SetValue(UIElement.FocusableProperty, false);
+   popup.SetValue(Popup.PopupAnimationProperty, PopupAnimation.Fade);
+   popup.SetValue(Popup.IsOpenProperty, new TemplateBindingExtension(ComboBox.IsDropDownOpenProperty));
+
+   FrameworkElementFactory dropDown = new FrameworkElementFactory(typeof(Grid));
+   dropDown.Name = "DropDown";
+   dropDown.SetValue(FrameworkElement.SnapsToDevicePixelsProperty, true);
+   dropDown.SetValue(FrameworkElement.MarginProperty, new Thickness(8, 4, 8, 14));
+
+   DropShadowEffect dropShadow = new DropShadowEffect {
+    Color = Colors.Black,
+    Opacity = 0.14,
+    BlurRadius = 14,
+    ShadowDepth = 3,
+    Direction = 270
+   };
+   dropShadow.Freeze();
+
+   FrameworkElementFactory dropDownBorder = new FrameworkElementFactory(typeof(Border));
+   dropDownBorder.Name = "DropDownBorder";
+   dropDownBorder.SetValue(Border.BackgroundProperty, PaperWhiteBrush);
+   dropDownBorder.SetValue(Border.BorderBrushProperty, SubtleBorderBrush);
+   dropDownBorder.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+   dropDownBorder.SetValue(Border.CornerRadiusProperty, new CornerRadius(14));
+   dropDownBorder.SetValue(Border.PaddingProperty, new Thickness(4));
+   dropDownBorder.SetValue(FrameworkElement.SnapsToDevicePixelsProperty, true);
+   dropDownBorder.SetValue(UIElement.EffectProperty, dropShadow);
+   Binding minWidthBinding = new Binding("ActualWidth");
+   minWidthBinding.RelativeSource = new RelativeSource(RelativeSourceMode.TemplatedParent);
+   dropDownBorder.SetBinding(FrameworkElement.MinWidthProperty, minWidthBinding);
+   dropDownBorder.SetValue(FrameworkElement.MaxHeightProperty, new TemplateBindingExtension(ComboBox.MaxDropDownHeightProperty));
+
+   FrameworkElementFactory scrollViewer = new FrameworkElementFactory(typeof(ScrollViewer));
+   scrollViewer.SetValue(FrameworkElement.MarginProperty, new Thickness(0));
+   scrollViewer.SetValue(FrameworkElement.SnapsToDevicePixelsProperty, true);
+   scrollViewer.SetValue(ScrollViewer.VerticalScrollBarVisibilityProperty, ScrollBarVisibility.Auto);
+   scrollViewer.SetValue(ScrollViewer.HorizontalScrollBarVisibilityProperty, ScrollBarVisibility.Disabled);
+
+   FrameworkElementFactory itemsPanel = new FrameworkElementFactory(typeof(StackPanel));
+   itemsPanel.SetValue(Panel.IsItemsHostProperty, true);
+   itemsPanel.SetValue(KeyboardNavigation.DirectionalNavigationProperty, KeyboardNavigationMode.Contained);
+   scrollViewer.AppendChild(itemsPanel);
+
+   dropDownBorder.AppendChild(scrollViewer);
+   dropDown.AppendChild(dropDownBorder);
+   popup.AppendChild(dropDown);
+   root.AppendChild(popup);
+
+   tpl.VisualTree = root;
+
+   Trigger hover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+   hover.Setters.Add(new Setter(Control.BackgroundProperty, SoftHoverBrush, "ToggleButton"));
+   tpl.Triggers.Add(hover);
+
+   Trigger focus = new Trigger { Property = UIElement.IsKeyboardFocusWithinProperty, Value = true };
+   focus.Setters.Add(new Setter(Control.BorderBrushProperty, MetricBlueBrush, "ToggleButton"));
+   tpl.Triggers.Add(focus);
+
+   Trigger open = new Trigger { Property = ComboBox.IsDropDownOpenProperty, Value = true };
+   open.Setters.Add(new Setter(Control.BorderBrushProperty, MetricBlueBrush, "ToggleButton"));
+   tpl.Triggers.Add(open);
+
+   Trigger disabled = new Trigger { Property = UIElement.IsEnabledProperty, Value = false };
+   disabled.Setters.Add(new Setter(UIElement.OpacityProperty, 0.5, "ToggleButton"));
+   disabled.Setters.Add(new Setter(UIElement.OpacityProperty, 0.5, "ContentSite"));
+   tpl.Triggers.Add(disabled);
+
+   style.Setters.Add(new Setter(Control.TemplateProperty, tpl));
    return style;
   }
 
   static Style CreateBevelComboBoxItemStyle() {
    Style style = new Style(typeof(ComboBoxItem));
-   style.Setters.Add(new Setter(Control.BackgroundProperty, PaperWhiteBrush));
+   style.Setters.Add(new Setter(Control.BackgroundProperty, Brushes.Transparent));
    style.Setters.Add(new Setter(Control.ForegroundProperty, InkBrush));
+   style.Setters.Add(new Setter(Control.FontSizeProperty, 12.5));
+   style.Setters.Add(new Setter(Control.FontWeightProperty, FontWeights.Normal));
    style.Setters.Add(new Setter(Control.PaddingProperty, new Thickness(10, 6, 10, 6)));
+   style.Setters.Add(new Setter(FrameworkElement.MarginProperty, new Thickness(0, 1, 0, 1)));
+   style.Setters.Add(new Setter(FrameworkElement.CursorProperty, Cursors.Hand));
+   style.Setters.Add(new Setter(Control.HorizontalContentAlignmentProperty, HorizontalAlignment.Left));
+   style.Setters.Add(new Setter(Control.VerticalContentAlignmentProperty, VerticalAlignment.Center));
+   style.Setters.Add(new Setter(FrameworkElement.FocusVisualStyleProperty, null));
+   style.Setters.Add(new Setter(FrameworkElement.SnapsToDevicePixelsProperty, true));
+
+   ControlTemplate tpl = new ControlTemplate(typeof(ComboBoxItem));
+   FrameworkElementFactory itemBorder = new FrameworkElementFactory(typeof(Border));
+   itemBorder.Name = "itemBd";
+   itemBorder.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
+   itemBorder.SetValue(Border.CornerRadiusProperty, new CornerRadius(10));
+   itemBorder.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Control.PaddingProperty));
+   itemBorder.SetValue(FrameworkElement.SnapsToDevicePixelsProperty, true);
+
+   FrameworkElementFactory presenter = new FrameworkElementFactory(typeof(ContentPresenter));
+   presenter.SetValue(ContentPresenter.HorizontalAlignmentProperty, new TemplateBindingExtension(Control.HorizontalContentAlignmentProperty));
+   presenter.SetValue(ContentPresenter.VerticalAlignmentProperty, new TemplateBindingExtension(Control.VerticalContentAlignmentProperty));
+   itemBorder.AppendChild(presenter);
+   tpl.VisualTree = itemBorder;
+
+   style.Setters.Add(new Setter(Control.TemplateProperty, tpl));
 
    Trigger hover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
    hover.Setters.Add(new Setter(Control.BackgroundProperty, CloudCardBrush));
    style.Triggers.Add(hover);
 
+   Trigger highlighted = new Trigger { Property = ComboBoxItem.IsHighlightedProperty, Value = true };
+   highlighted.Setters.Add(new Setter(Control.BackgroundProperty, CloudCardBrush));
+   style.Triggers.Add(highlighted);
+
    Trigger selected = new Trigger { Property = ComboBoxItem.IsSelectedProperty, Value = true };
    selected.Setters.Add(new Setter(Control.BackgroundProperty, CharcoalBrush));
    selected.Setters.Add(new Setter(Control.ForegroundProperty, CloudCardBrush));
+   selected.Setters.Add(new Setter(Control.FontWeightProperty, FontWeights.SemiBold));
    style.Triggers.Add(selected);
 
    return style;
   }
 
   void RaiseAppearanceChanged() {
-   if (applyingAppearance) return;
+   if (applyingAppearance || suppressingSwitchAppearanceNotify) return;
    var appearanceHandler = AppearanceChanged;
    if (appearanceHandler != null) appearanceHandler(this, EventArgs.Empty);
    var displayHandler = DisplayChanged;

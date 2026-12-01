@@ -12,6 +12,9 @@ namespace AMLyrics {
  public sealed class LyricsAutoCalibrator {
   const double MaxPlausibleResidualSeconds = 12.0;
   const double MaxConsistentSpreadSeconds = 0.35;
+  const double RecheckConsistentSpreadSeconds = 0.30;
+  const double RecheckMinDivergenceSeconds = 0.25;
+  const double ComparisonEpsilon = 1e-9;
   const double MinBigramSimilarity = 0.72;
   const int MaxBufferedSamples = 5;
 
@@ -48,10 +51,33 @@ namespace AMLyrics {
    double rawClockPositionSeconds,
    bool wasRecentlySeeked,
    bool userHasExplicitOffset) {
+   return Observe(
+    trackKey,
+    providerId,
+    onlineDoc,
+    nativeSnap,
+    rawClockPositionSeconds,
+    wasRecentlySeeked,
+    userHasExplicitOffset,
+    false,
+    0.0);
+  }
+
+  public AutoCalibrationSuggestion Observe(
+   string trackKey,
+   string providerId,
+   LyricDocument onlineDoc,
+   NativeLyricsSnapshot nativeSnap,
+   double rawClockPositionSeconds,
+   bool wasRecentlySeeked,
+   bool userHasExplicitOffset,
+   bool hasRememberedAutoOffset,
+   double rememberedAutoOffset) {
 
    if (string.IsNullOrWhiteSpace(trackKey)) return null;
    if (userHasExplicitOffset || wasRecentlySeeked) return null;
    if (double.IsNaN(rawClockPositionSeconds) || double.IsInfinity(rawClockPositionSeconds)) return null;
+   if (hasRememberedAutoOffset && (double.IsNaN(rememberedAutoOffset) || double.IsInfinity(rememberedAutoOffset))) return null;
    if (onlineDoc == null || !onlineDoc.IsSynchronized || onlineDoc.Lines == null || onlineDoc.Lines.Count == 0) return null;
    if (nativeSnap == null || nativeSnap.Availability != NativeLyricsAvailability.Available || nativeSnap.Entries == null || nativeSnap.Entries.Count == 0) return null;
 
@@ -106,6 +132,26 @@ namespace AMLyrics {
    samples.Add(delta);
    while (samples.Count > MaxBufferedSamples) {
     samples.RemoveAt(0);
+   }
+
+   if (hasRememberedAutoOffset) {
+    double recheckMedian;
+    if (!TryComputeRecheckOffset(samples, out recheckMedian)) {
+     return null;
+    }
+
+    double candidate = RoundTo05(recheckMedian);
+    if (Math.Abs(candidate - rememberedAutoOffset) < RecheckMinDivergenceSeconds - ComparisonEpsilon) {
+     return null;
+    }
+
+    calibratedKeys.Add(sessionKey);
+    return new AutoCalibrationSuggestion {
+     TrackKey = trackKey,
+     ProviderId = trimmedProvider,
+     SuggestedAbsoluteOffset = candidate,
+     SampleCount = samples.Count
+    };
    }
 
    double suggested;
@@ -196,6 +242,25 @@ namespace AMLyrics {
    }
 
    return false;
+  }
+
+  static bool TryComputeRecheckOffset(List<double> buffer, out double median) {
+   median = 0.0;
+   if (buffer == null || buffer.Count < 3) return false;
+
+   var recent = new List<double>(3);
+   recent.Add(buffer[buffer.Count - 3]);
+   recent.Add(buffer[buffer.Count - 2]);
+   recent.Add(buffer[buffer.Count - 1]);
+   recent.Sort();
+
+   double spread = recent[2] - recent[0];
+   if (spread > RecheckConsistentSpreadSeconds + ComparisonEpsilon) {
+    return false;
+   }
+
+   median = recent[1];
+   return true;
   }
 
   static double RoundTo05(double value) {

@@ -41,6 +41,8 @@ class Stage4Tests {
    TestAppleMusicCacheLyricsProvider(tempRoot);
    TestLyricsRetimer();
    TestLyricTimingAppleCacheLead();
+   TestDisplaySettingsFontWeightNormalization();
+   TestLyricTimingThreeTierPriority();
    TestPreferencesStoreStage4RoundtripAndLegacy(tempRoot);
    TestTrackResolverSingleAndDuet();
    TestVerticalLayoutAndMixedScript();
@@ -339,6 +341,69 @@ class Stage4Tests {
    "LyricTiming: third-party default lead remains 1.5s");
  }
 
+ static void TestDisplaySettingsFontWeightNormalization() {
+  var s = new LyricsDisplaySettings();
+  s.FontWeightName = "细体";
+  s.Normalize();
+  Check(s.FontWeightName == "细体", "DisplaySettings.Normalize: preserves 细体");
+
+  s.FontWeightName = "常规";
+  s.Normalize();
+  Check(s.FontWeightName == "常规", "DisplaySettings.Normalize: preserves 常规");
+
+  s.FontWeightName = "粗体";
+  s.Normalize();
+  Check(s.FontWeightName == "粗体", "DisplaySettings.Normalize: preserves 粗体");
+
+  s.FontWeightName = "半粗";
+  s.Normalize();
+  Check(s.FontWeightName == "粗体", "DisplaySettings.Normalize: maps legacy 半粗 -> 粗体");
+
+  s.FontWeightName = "特黑体";
+  s.Normalize();
+  Check(s.FontWeightName == "常规", "DisplaySettings.Normalize: invalid font weight falls back to 常规");
+
+  s.FontWeightName = "  ";
+  s.Normalize();
+  Check(s.FontWeightName == "常规", "DisplaySettings.Normalize: blank font weight falls back to 常规");
+ }
+
+ static void TestLyricTimingThreeTierPriority() {
+  var timing = new LyricTiming();
+  string trackKey = "SongPriority";
+  string providerId = "qq";
+
+  // Tier 3: default
+  Near(timing.Read(trackKey, providerId), LyricTiming.DefaultLeadSeconds, 0.0001,
+   "LyricTiming 3-tier: falls back to provider default when no auto/manual offset exists");
+  Check(!timing.HasExplicitOffset(trackKey, providerId) && !timing.HasAutoOffset(trackKey, providerId),
+   "LyricTiming 3-tier: initial HasExplicitOffset and HasAutoOffset are false");
+
+  // Tier 2: auto offset
+  timing.SetAutoOffset(trackKey, providerId, 2.35);
+  double readAuto;
+  Check(!timing.HasExplicitOffset(trackKey, providerId),
+   "LyricTiming 3-tier: SetAutoOffset does not mark HasExplicitOffset");
+  Check(timing.HasAutoOffset(trackKey, providerId) && timing.TryReadAutoOffset(trackKey, providerId, out readAuto) && Math.Abs(readAuto - 2.35) < 0.001,
+   "LyricTiming 3-tier: SetAutoOffset stores auto offset");
+  Near(timing.Read(trackKey, providerId), 2.35, 0.0001,
+   "LyricTiming 3-tier: Read returns auto offset over default");
+
+  // Tier 1: manual offset overrides auto
+  timing.SetAbsolute(trackKey, providerId, 0.85);
+  Check(timing.HasExplicitOffset(trackKey, providerId),
+   "LyricTiming 3-tier: SetAbsolute marks HasExplicitOffset=true");
+  Near(timing.Read(trackKey, providerId), 0.85, 0.0001,
+   "LyricTiming 3-tier: manual offset overrides auto offset");
+
+  // Reset clears both manual and auto offsets
+  timing.Reset(trackKey, providerId);
+  Check(!timing.HasExplicitOffset(trackKey, providerId) && !timing.HasAutoOffset(trackKey, providerId),
+   "LyricTiming 3-tier: Reset clears both manual and auto offsets");
+  Near(timing.Read(trackKey, providerId), LyricTiming.DefaultLeadSeconds, 0.0001,
+   "LyricTiming 3-tier: Read returns default after Reset");
+ }
+
  static void TestPreferencesStoreStage4RoundtripAndLegacy(string tempRoot) {
   string prefPath = Path.Combine(tempRoot, "stage4-prefs.json");
   var store = new LyricsPreferencesStore(prefPath);
@@ -354,6 +419,7 @@ class Stage4Tests {
   prefs.Display.BackgroundVocalsEnabled = false;
   prefs.Display.VerticalHeight = 620;
   prefs.Display.AnimationFps = 60;
+  prefs.AutoTimingOffsets["TrackAuto||qq"] = 2.15;
 
   var saveRes = store.Save(prefs);
   Check(saveRes.Succeeded, "PreferencesStore Stage4: Save succeeds");
@@ -372,6 +438,9 @@ class Stage4Tests {
    Check(!p.Display.BackgroundVocalsEnabled, "PreferencesStore Stage4: round-trips BackgroundVocalsEnabled=false");
    Near(p.Display.VerticalHeight, 620, 0.01, "PreferencesStore Stage4: round-trips VerticalHeight=620");
    Check(p.Display.AnimationFps == 60, "PreferencesStore Stage4: round-trips AnimationFps=60");
+   double autoVal;
+   Check(p.AutoTimingOffsets != null && p.AutoTimingOffsets.TryGetValue("TrackAuto||qq", out autoVal) && Math.Abs(autoVal - 2.15) < 0.001,
+    "PreferencesStore Stage4: round-trips AutoTimingOffsets");
   }
 
   // Legacy 30 FPS migration -> 60 FPS
@@ -381,9 +450,9 @@ class Stage4Tests {
   Check(legacy30Res.Status == LyricsPreferencesLoadStatus.Loaded && legacy30Res.Preferences.Display.AnimationFps == 60,
    "PreferencesStore Stage4: legacy AnimationFps=30 migrates cleanly to 60");
 
-  // Legacy v1 compatibility
+  // Legacy v1 compatibility (without AutoTimingOffsets, with legacy FontWeightName="半粗")
   string legacyPath = Path.Combine(tempRoot, "stage4-legacy-v1.json");
-  string legacyJson = "{\"Version\":1,\"Enabled\":true,\"Locked\":false,\"Width\":800,\"Display\":{\"FontSize\":32,\"ForegroundHex\":\"#FFFFFF\",\"FontFamilyName\":\"Segoe UI\",\"FontWeightName\":\"常规\",\"StrokeHex\":\"#0F0F12\",\"BackgroundOpacity\":0.2,\"StrokeEnabled\":true,\"ShadowEnabled\":true,\"AnimateLongLines\":true}}";
+  string legacyJson = "{\"Version\":1,\"Enabled\":true,\"Locked\":false,\"Width\":800,\"Display\":{\"FontSize\":32,\"ForegroundHex\":\"#FFFFFF\",\"FontFamilyName\":\"Segoe UI\",\"FontWeightName\":\"半粗\",\"StrokeHex\":\"#0F0F12\",\"BackgroundOpacity\":0.2,\"StrokeEnabled\":true,\"ShadowEnabled\":true,\"AnimateLongLines\":true}}";
   File.WriteAllText(legacyPath, legacyJson, new UTF8Encoding(false));
 
   var legacyRes = new LyricsPreferencesStore(legacyPath).Load();
@@ -397,10 +466,13 @@ class Stage4Tests {
          d.DuetAlignmentEnabled &&
          d.BackgroundVocalsEnabled &&
          d.AnimationFps == 120 &&
+         d.FontWeightName == "粗体" &&
+         legacyRes.Preferences.AutoTimingOffsets != null &&
+         legacyRes.Preferences.AutoTimingOffsets.Count == 0 &&
          Math.Abs(d.VerticalHeight - LyricsDisplaySettings.DefaultVerticalHeight) < 0.01 &&
          double.IsNaN(legacyRes.Preferences.SettingsWindowLeft) &&
          double.IsNaN(legacyRes.Preferences.SettingsWindowTop),
-    "PreferencesStore Stage4: legacy v1 defaults all new Stage 4 fields cleanly (incl. AnimationFps=120)");
+    "PreferencesStore Stage4: legacy v1 defaults all new Stage 4 fields cleanly (incl. AnimationFps=120, 半粗->粗体, AutoTimingOffsets)");
   }
  }
 

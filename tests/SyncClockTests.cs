@@ -26,7 +26,10 @@ namespace AMLyricsTests {
 
   static int Main() {
    TestPlaybackClock();
+   TestSweepTimeSmoother();
+   TestTimedLineScrollShift();
    TestLyricsAutoCalibrator();
+   TestNativeLyricsLowIntensityPolling();
    TestProviderScopedTiming();
    TestKrcAndBalancedMatching();
    TestAmllAndFiveSourcePriority().GetAwaiter().GetResult();
@@ -130,6 +133,146 @@ namespace AMLyricsTests {
     "PlaybackClock: 1.026s integer-floor SMTC ticks do not slew clock backward into floor trough");
   }
 
+  static void TestSweepTimeSmoother() {
+   // 1. Positive offset catch-up: monotonic, speed within [0.45x, 1.85x], converges within 0.8s without overshoot
+   double mono = 100.0;
+   var smoother = new SweepTimeSmoother(() => mono);
+   smoother.SnapTo(10.0);
+   Check(!smoother.IsConverging, "SweepTimeSmoother: not converging immediately after SnapTo");
+
+   double dt = 0.02;
+   double prev = smoother.CurrentPosition;
+   bool monoOk = true;
+   bool speedOk = true;
+   bool noOvershoot = true;
+   double target = 10.15;
+   for (int i = 1; i <= 40; i++) { // 40 * 0.02s = 0.80s
+    mono += dt;
+    target += dt;
+    double next = smoother.Advance(target, 1.0, true, false);
+    double step = next - prev;
+    if (next < prev - 1e-9) monoOk = false;
+    if (step < dt * SweepTimeSmoother.MinSpeedFactor - 1e-9 || step > dt * SweepTimeSmoother.MaxSpeedFactor + 1e-9) speedOk = false;
+    if (next > target + 1e-9) noOvershoot = false;
+    prev = next;
+   }
+   Check(monoOk, "SweepTimeSmoother: positive catch-up advances monotonically");
+   Check(speedOk, "SweepTimeSmoother: positive catch-up speed stays within [0.45x, 1.85x]");
+   Check(noOvershoot, "SweepTimeSmoother: positive catch-up does not overshoot target");
+   Check(Math.Abs(prev - target) < SweepTimeSmoother.LockDeadbandSeconds && !smoother.IsConverging,
+    "SweepTimeSmoother: positive catch-up converges and locks within 0.8s");
+
+   // Large positive offset (0.80s) verifies 1.85x speed cap
+   mono = 200.0;
+   smoother.SnapTo(10.0);
+   mono += 0.02;
+   double cappedStep = smoother.Advance(10.80, 1.0, true, false) - 10.0;
+   Check(Math.Abs(cappedStep - 0.02 * SweepTimeSmoother.MaxSpeedFactor) < 1e-6 && smoother.IsConverging,
+    "SweepTimeSmoother: large positive offset clamps step to 1.85x and sets IsConverging");
+
+   // 2. Negative offset correction: gentle slowdown >= 0.45x, never goes backward, smooth convergence
+   mono = 300.0;
+   smoother.SnapTo(10.50);
+   prev = smoother.CurrentPosition;
+   double negTarget = 10.10;
+   bool negNoBackward = true;
+   bool negMinSpeedOk = true;
+   bool negNoOvershoot = true;
+   for (int i = 1; i <= 50; i++) {
+    mono += dt;
+    negTarget += dt;
+    double next = smoother.Advance(negTarget, 1.0, true, false);
+    double step = next - prev;
+    if (next < prev - 1e-9) negNoBackward = false;
+    if (step < dt * SweepTimeSmoother.MinSpeedFactor - 1e-9 || step > dt * SweepTimeSmoother.MaxSpeedFactor + 1e-9) negMinSpeedOk = false;
+    if (next < negTarget - 1e-9) negNoOvershoot = false;
+    prev = next;
+   }
+   Check(negNoBackward, "SweepTimeSmoother: negative offset correction never moves backward");
+   Check(negMinSpeedOk, "SweepTimeSmoother: negative offset correction speed stays >= 0.45x");
+   Check(negNoOvershoot, "SweepTimeSmoother: negative offset correction does not undershoot target");
+   Check(Math.Abs(prev - negTarget) < 0.02, "SweepTimeSmoother: negative offset smoothly converges");
+
+   // 3. Immediate snap on >= 2.5s jump, paused state (isPlaying=false), and snapImmediate=true
+   mono = 400.0;
+   smoother.SnapTo(20.0);
+   mono += dt;
+   double snapLarge = smoother.Advance(22.55, 1.0, true, false);
+   Check(Math.Abs(snapLarge - 22.55) < 1e-9 && !smoother.IsConverging,
+    "SweepTimeSmoother: >= 2.5s offset snaps immediately");
+
+   mono += dt;
+   double snapPaused = smoother.Advance(23.10, 1.0, false, false);
+   Check(Math.Abs(snapPaused - 23.10) < 1e-9 && !smoother.IsConverging,
+    "SweepTimeSmoother: isPlaying=false snaps immediately");
+
+   smoother.Advance(23.10, 1.0, true, false);
+   mono += dt;
+   double snapFlag = smoother.Advance(23.60, 1.0, true, true);
+   Check(Math.Abs(snapFlag - 23.60) < 1e-9 && !smoother.IsConverging,
+    "SweepTimeSmoother: snapImmediate=true snaps immediately");
+
+   // 4. Deadband < 0.004s locks precisely and clears IsConverging
+   mono = 500.0;
+   smoother.SnapTo(30.0);
+   mono += dt;
+   double deadbandTarget = 30.0 + dt + 0.002;
+   double locked = smoother.Advance(deadbandTarget, 1.0, true, false);
+   Check(Math.Abs(locked - deadbandTarget) < 1e-9 && !smoother.IsConverging,
+    "SweepTimeSmoother: < 0.004s error locks precisely and clears IsConverging");
+  }
+
+  static void TestTimedLineScrollShift() {
+   // 1. No overflow or invalid inputs return 0.0
+   Check(KaraokeSweepMath.ComputeTimedLineScrollShift(12.0, 10.0, 15.0, 500.0, 400.0, true) == 0.0,
+    "ComputeTimedLineScrollShift: no overflow returns 0.0");
+   Check(KaraokeSweepMath.ComputeTimedLineScrollShift(12.0, 15.0, 10.0, 500.0, 700.0, true) == 0.0,
+    "ComputeTimedLineScrollShift: invalid window (end <= start) returns 0.0");
+   Check(KaraokeSweepMath.ComputeTimedLineScrollShift(double.NaN, 10.0, 15.0, 500.0, 700.0, true) == 0.0,
+    "ComputeTimedLineScrollShift: NaN playbackSeconds returns 0.0");
+   Check(KaraokeSweepMath.ComputeTimedLineScrollShift(10.02, 10.0, 10.03, 500.0, 700.0, true) == 0.0,
+    "ComputeTimedLineScrollShift: < 0.05s duration returns 0.0");
+
+   // 2. 2s short line: headHold=0.20s, tailHold=0.24s, travel=1.56s, maxShift=202 (with stroke)
+   double max2 = 202.0;
+   double s2Head = KaraokeSweepMath.ComputeTimedLineScrollShift(10.19, 10.0, 12.0, 500.0, 700.0, true);
+   double s2Mid = KaraokeSweepMath.ComputeTimedLineScrollShift(10.98, 10.0, 12.0, 500.0, 700.0, true); // 0.20 + 0.78 = 0.98 -> progress=0.5
+   double s2Tail = KaraokeSweepMath.ComputeTimedLineScrollShift(11.77, 10.0, 12.0, 500.0, 700.0, true);
+   Check(s2Head == 0.0, "ComputeTimedLineScrollShift: 2s line holds at 0 during 0.20s headHold");
+   Check(Math.Abs(s2Mid - (-max2 * 0.5)) < 0.01, "ComputeTimedLineScrollShift: 2s line reaches 50% at midpoint");
+   Check(Math.Abs(s2Tail - (-max2)) < 0.01, "ComputeTimedLineScrollShift: 2s line reaches -maxShift at 0.24s tailHold");
+
+   // 3. 5s long line: headHold=0.50s, tailHold=0.60s, travel=3.90s, strict monotonic one-way
+   double max5 = 200.0; // strokeEnabled=false -> exact contentSpan - viewportSpan
+   Check(KaraokeSweepMath.ComputeTimedLineScrollShift(10.49, 10.0, 15.0, 500.0, 700.0, false) == 0.0,
+    "ComputeTimedLineScrollShift: 5s line holds at 0 during 0.50s headHold");
+   double s5Quarter = KaraokeSweepMath.ComputeTimedLineScrollShift(11.475, 10.0, 15.0, 500.0, 700.0, false); // 0.50 + 0.975 = 1.475 -> 25%
+   double s5ThreeQuarter = KaraokeSweepMath.ComputeTimedLineScrollShift(13.425, 10.0, 15.0, 500.0, 700.0, false); // 0.50 + 2.925 = 3.425 -> 75%
+   Check(Math.Abs(s5Quarter - (-50.0)) < 0.05 && Math.Abs(s5ThreeQuarter - (-150.0)) < 0.05,
+    "ComputeTimedLineScrollShift: 5s line progresses linearly through mid travel");
+   bool oneWayOk = true;
+   double prevShift = 0.0;
+   for (int i = 0; i <= 100; i++) {
+    double t = 10.0 + i * 0.05;
+    double cur = KaraokeSweepMath.ComputeTimedLineScrollShift(t, 10.0, 15.0, 500.0, 700.0, false);
+    if (cur > prevShift + 1e-9 || cur < -max5 - 1e-9 || cur > 1e-9) oneWayOk = false;
+    prevShift = cur;
+   }
+   Check(oneWayOk && Math.Abs(prevShift - (-max5)) < 1e-6,
+    "ComputeTimedLineScrollShift: 5s line is strictly one-way non-increasing and stays at -maxShift");
+
+   // 4. 20s interlude/final line capped at 9.0s (headHold=0.80s, tailHold=1.00s)
+   double s20At9 = KaraokeSweepMath.ComputeTimedLineScrollShift(19.0, 10.0, 30.0, 500.0, 700.0, false);
+   double s20At85 = KaraokeSweepMath.ComputeTimedLineScrollShift(18.5, 10.0, 30.0, 500.0, 700.0, false);
+   Check(Math.Abs(s20At85 - (-max5)) < 1e-6 && Math.Abs(s20At9 - (-max5)) < 1e-6,
+    "ComputeTimedLineScrollShift: 20s line caps at 9.0s and finishes at -maxShift");
+
+   // 5. 0.5s ultra-short line compresses holds to preserve >= 70% travel (total hold = 0.15s, travel = 0.35s)
+   double s05Mid = KaraokeSweepMath.ComputeTimedLineScrollShift(10.25, 10.0, 10.5, 500.0, 700.0, false);
+   Check(s05Mid < -80.0 && s05Mid > -120.0,
+    "ComputeTimedLineScrollShift: 0.5s ultra-short line compresses holds and scrolls smoothly in middle");
+  }
+
   static void TestLyricsAutoCalibrator() {
    var cal = new LyricsAutoCalibrator();
    var doc = new LyricDocument {
@@ -165,6 +308,60 @@ namespace AMLyricsTests {
    // Skips AMLL and apple_cache native masters
    Check(cal.Observe("Track1", "amll", doc, snap(1), 14.2, false, false) == null, "AutoCalibrator: skips amll native master");
    Check(cal.Observe("Track1", "apple_cache", doc, snap(1), 14.2, false, false) == null, "AutoCalibrator: skips apple_cache native master");
+
+   // Low-intensity recheck mode (hasRememberedAutoOffset=true)
+   var recheckDoc = new LyricDocument {
+    IsSynchronized = true,
+    ProviderId = "qq",
+    Lines = new List<LyricLine> {
+     new LyricLine(10.0, "第一句歌词"),
+     new LyricLine(15.0, "第二句歌词"),
+     new LyricLine(20.0, "第三句歌词"),
+     new LyricLine(25.0, "第四句歌词")
+    }
+   };
+   Func<int, NativeLyricsSnapshot> recheckSnap = idx => new NativeLyricsSnapshot {
+    Availability = NativeLyricsAvailability.Available,
+    ActiveIndex = idx,
+    Entries = new List<NativeLyricEntry> {
+     new NativeLyricEntry { Text = "第一句歌词" },
+     new NativeLyricEntry { Text = "第二句歌词" },
+     new NativeLyricEntry { Text = "第三句歌词" },
+     new NativeLyricEntry { Text = "第四句歌词" }
+    }
+   };
+
+   // 2 consistent transitions do NOT trigger suggestion when hasRememberedAutoOffset=true
+   cal.Reset("TrackRecheck", "qq");
+   Check(cal.Observe("TrackRecheck", "qq", recheckDoc, recheckSnap(0), 9.0, false, false, true, 1.0) == null,
+    "AutoCalibrator recheck: initial index returns null");
+   Check(cal.Observe("TrackRecheck", "qq", recheckDoc, recheckSnap(1), 13.5, false, false, true, 1.0) == null,
+    "AutoCalibrator recheck: 1st transition returns null");
+   Check(cal.Observe("TrackRecheck", "qq", recheckDoc, recheckSnap(2), 18.5, false, false, true, 1.0) == null,
+    "AutoCalibrator recheck: 2 consistent transitions do not trigger suggestion");
+   // 3rd consistent transition with spread <= 0.30s and divergence >= 0.25s triggers updated suggestion
+   var recheckHit = cal.Observe("TrackRecheck", "qq", recheckDoc, recheckSnap(3), 23.48, false, false, true, 1.0);
+   Check(recheckHit != null && recheckHit.SampleCount == 3 && Math.Abs(recheckHit.SuggestedAbsoluteOffset - 1.5) < 0.01,
+    "AutoCalibrator recheck: 3 consistent transitions with >= 0.25s divergence emit updated suggestion");
+
+   // 3 consistent transitions with divergence < 0.25s silently return null
+   cal.Reset("TrackRecheckSmall", "qq");
+   cal.Observe("TrackRecheckSmall", "qq", recheckDoc, recheckSnap(0), 9.0, false, false, true, 1.5);
+   cal.Observe("TrackRecheckSmall", "qq", recheckDoc, recheckSnap(1), 13.4, false, false, true, 1.5);
+   cal.Observe("TrackRecheckSmall", "qq", recheckDoc, recheckSnap(2), 18.4, false, false, true, 1.5);
+   var recheckSmall = cal.Observe("TrackRecheckSmall", "qq", recheckDoc, recheckSnap(3), 23.4, false, false, true, 1.5);
+   Check(recheckSmall == null,
+    "AutoCalibrator recheck: 3 consistent transitions with < 0.25s divergence silently return null");
+  }
+
+  static void TestNativeLyricsLowIntensityPolling() {
+   using (var svc = new AppleMusicNativeLyricsService()) {
+    Check(!svc.IsLowIntensityPolling, "AppleMusicNativeLyricsService: defaults to IsLowIntensityPolling=false");
+    svc.SetLowIntensityPolling(true);
+    Check(svc.IsLowIntensityPolling, "AppleMusicNativeLyricsService: SetLowIntensityPolling(true) enables low-intensity mode");
+    svc.SetLowIntensityPolling(false);
+    Check(!svc.IsLowIntensityPolling, "AppleMusicNativeLyricsService: SetLowIntensityPolling(false) restores normal mode");
+   }
   }
 
   static void TestProviderScopedTiming() {

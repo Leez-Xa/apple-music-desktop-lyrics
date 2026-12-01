@@ -1,6 +1,6 @@
 ﻿# Apple Music 桌面歌词 — 完整使用教程与构建指南
 
-本文档覆盖 **Stage 4**（最新验证构建：`outputs/build-stage4-timing-fix-20261130-230637/`）的完整上手流程、界面交互、设置中心 5 大页面详解、排错 FAQ 以及本机构建与自动化测试命令。
+本文档覆盖最新验证构建（`outputs/build-timed-line-scroll-20261202-004932/`）的完整上手流程、界面交互、设置中心 5 大页面详解、排错 FAQ 以及本机构建与自动化测试命令。
 
 ---
 
@@ -50,8 +50,9 @@
   - 拖动 **左 / 右边缘**：按比例缩放字号（`20–60 DIP`），列宽自动更新并锚定对侧边缘。
 - 边缘拖拽期间会保持半透明定位框可见并临时收起悬浮按钮，松手后自动保存。
 
-### 2.3 纯粹模式自适应宽度与暂停自动淡出
-- **纯粹模式自适应宽度**：在横排模式且底板透明度为 `0%`（纯粹模式）时，开启「自适应宽度」后浮层宽度会根据当前歌词内容在 `[260 DIP, 用户拖拽最大宽度]` 范围内以**水平中心为锚点**平滑伸缩，绝不超过你拖拽设定的最大宽度；超长句仍在最大宽度内平滑居中追踪当前演唱字词。
+### 2.3 纯粹模式自适应宽度、逐行长句单程滚动与暂停自动淡出
+- **零卡顿 GPU 纯粹模式自适应宽度**：在横排模式且底板透明度为 `0%`（纯粹模式）时，开启「Pure Mode 自适应宽度」后顶层窗口静止在最大宽度（0 次分层位图重建、0 次字形重排、绝对中轴零漂移），居中悬停黑框以 **120 FPS GPU 动画** 在 `[260 DIP, 用户拖拽最大宽度]` 间平滑伸缩，空白两侧通过 Win32 `WM_NCHITTEST` 原生穿透鼠标不误触；切至竖排时开关自动变灰禁用，切回横排自动恢复你之前的开/关选择。
+- **120 FPS 换句过渡与逐行长句单程滚完**：同曲换句提供 120 FPS 克制柔和过渡（遵循系统减弱动画设置），2 行升 3 行或出现背景和声时底部悬浮胶囊工具栏自动下移绝不遮挡歌词；纯逐行超长句按当前句有效时长（自动封顶 9s 防间奏龟速）动态分配首尾停留与 120 FPS 匀速单程滚完，暂停即定格、绝不倒滚，副轨保持安静不晃眼。
 - **暂停自动淡出**：开启后，当歌曲暂停、鼠标未悬停且设置窗未打开持续 **5 秒**时，歌词浮层平滑淡出（350ms）；恢复播放、鼠标移入、打开设置或按下快捷键（`Ctrl+Alt+L` / `Ctrl+Alt+Shift+L`）时立即淡入（180ms）。
 
 ### 2.4 真鼠标穿透锁定与解锁
@@ -66,38 +67,38 @@
 
 ## 3. Bevel 独立设置中心（5 大页面详解）
 
-点击工具栏 `⚙` 打开独立的无边框圆角 Bevel 设置窗口（可拖动标题栏任意摆放并持久记忆位置，按 `Esc` 或再次点击 `⚙` 关闭）。设置与校时自动持久化至 `work/state/settings.json`。
+点击工具栏 `⚙` 打开独立的无边框圆角 Bevel 设置窗口（宽 `620 DIP`，收缩五字侧边栏，**高度随当前页面内容自动贴合**，底留白与右留白严格一致 `20 DIP`；可拖动标题栏任意摆放并记忆位置）。设置窗口不强制置顶，打开期间保留歌词黑框，点击外部任意应用或桌面即自动关闭并同步取消黑框（打开 16 槽调色盘或导入文件弹窗时自动防误关）；全界面分段胶囊、导航与开关均采用 **120 FPS 轻弹性滑动动效**。设置与校时自动持久化至 `work/state/settings.json`。
 
 ### 页面 1：布局与显示
 - **行数模式**：`双行`（默认，显示当前句 + 下一句或译文） / `单行`（隐藏下一句；若开启并存在翻译或音译，仍保留当前句译文）。
 - **排布方向**：`横排` / `竖排`。竖排模式严格单列不折行：中日韩与全角字符直立排布，连续英文单词/数字顺时针旋转 90° 纵向排布，多列自右向左排列（主轨最右，译文/下一句在左侧），超长句保持字号不变并在设定高度内自上而下居中跟随扫光（关闭长句动画时底部显示省略符 `⋮`）。
-- **排版参数**：字号滑块（`20–60 DIP`，附 `A−` / `A＋` 微调）、字体族与字重（常规 / 半粗 / 粗体）、底板不透明度（`0%–100%`，`0%` 为纯粹透明模式）。
+- **排版参数**：字号滑块（`20–60 DIP`，附 `A−` / `A＋` 微调）、统一 Bevel 圆角字体下拉框与 **「细体 / 常规 / 粗体」** 三档分段胶囊（全中文字体真实区分，旧配置 `"半粗"` 自动兼容为 `"粗体"`）、底板不透明度（`0%–100%`，`0%` 为纯粹透明模式）。
 - **显示增强开关**：
-  - `纯粹模式自适应宽度`
+  - `Pure Mode 自适应宽度`（切竖排自动取消并变灰禁用，切回横排恢复原选择）
   - `暂停 5 秒自动淡出`
-  - `对唱左右对齐`（检测 TTML 多声部 `ttm:agent` 时，主声部居左、副声部居右；独唱曲目保持居中）
-  - `显示背景和声 (x-bg)`（以 ~0.68x 柔和副行呈现和声，不干扰主轨逐字扫光）
+  - `对唱左右分轨`（检测 TTML 多声部 `ttm:agent` 时，主声部居左、副声部居右；独唱曲目保持居中）
+  - `背景和声轻量化`（以 ~0.68x 柔和副行呈现和声，不干扰主轨逐字扫光）
 
 ### 页面 2：主题与配色
 - **7 套内置渐变方案**（`霓虹流光`、`霓虹晚霞`、`马卡龙甜心`、`马卡龙星云`、`极光青绿`、`流金珊瑚`、`经典纯白`），手动修改任一颜色自动联动切换为 `自定义`。
-- **2×2 颜色定制**：`已唱主色`、`已唱渐变`、`未唱颜色` 与 `[✓] 文字描边`（取消勾选时同步禁用描边色输入），支持 HEX 手动输入或打开 Bevel 风格 **16 格自定义调色盘**（2D SV 色板 + 色相条 + RGB/HEX + 32 基础色 + 16 个持久化自存色槽）。
+- **2×2 颜色定制**：`已唱主色`、`已唱渐变`、`未唱颜色` 与 `[✓] 文字描边`（取消勾选时同步禁用描边色输入），支持 HEX 手动输入或打开 Bevel 风格 **16 格自定义调色盘**（非强制置顶，2D SV 色板 + 色相条 + RGB/HEX + 32 基础色 + 16 个持久化自存色槽）。
 
 ### 页面 3：动效与性能
 - **动效帧率（VSync 锁帧）**：
-  - `120 帧 · 丝滑`（默认）：播放逐字歌词时启用 WPF `CompositionTarget.Rendering` VSync 锁帧渲染（最高 120 FPS），暂停/隐藏/逐行歌词自动退订；
+  - `120 帧 · 丝滑`（默认）：播放逐字歌词或超长逐行歌词时启用 WPF `CompositionTarget.Rendering` VSync 锁帧渲染（最高 120 FPS），暂停/隐藏/短逐行歌词自动退订；
   - `60 帧 · 省电`：以 VSync 60 FPS 节拍平滑渲染，兼顾续航。
   - *(旧版配置中的 `30 帧` 升级后会自动平滑迁移为 `60 帧`，不损坏原配置文件。)*
-- **渲染开关**：`字词舒展`（三次缓出微放大 ~1.05x + 柔和微升像素对齐无抖动）、`已唱霓虹辉光`、`文字阴影`、`长句平滑展示`（关闭时超长句以省略号截断）。
+- **渲染开关**：`逐字微膨胀动效`（三次缓出微放大 ~1.05x + 柔和微升像素对齐无抖动）、`已唱霓虹柔光`、`文字轻阴影`、`超长句平滑滚动跟随`（关闭时超长句以省略号截断）。
 
 ### 页面 4：歌词与语言
 - **Apple 原生缓存状态灯**：绿点（Recovery Green）实时指示当前是否命中 Apple Music 本地逐字缓存。
 - **六源自动匹配与换源**：按 `Apple 原生缓存 > AMLL > 酷狗 KRC > QQ QRC > 网易云 YRC > LRCLIB` 优先匹配；点击「换一版歌词」可在所有可用候选源及 LRCLIB 多版本间循环切换，并按歌曲记住偏好词源。
-- **重试与本地导入**：点击「重试」清除该曲临时未匹配缓存重新检索；点击「导入本地歌词」或按 `Ctrl+O` 导入 UTF-8 格式的 `*.lrc;*.yrc;*.qrc;*.krc;*.ttml;*.txt`（拒绝大于 2 MB 或非 UTF-8 乱码文件，仅内存关联当前曲目，不修改源文件）。
+- **重试与本地导入**：点击「重试」清除该曲临时未匹配缓存重新检索；点击「本地导入」或按 `Ctrl+O` 导入 UTF-8 格式的 `*.lrc;*.yrc;*.qrc;*.krc;*.ttml;*.txt`（拒绝大于 2 MB 或非 UTF-8 乱码文件，仅内存关联当前曲目，不修改源文件）。
 - **翻译与音译开关**：支持勾选「显示翻译」与「显示音译」；单开一种为双轨，同时开启且均存在时自动进入紧凑三轨（原文 + 音译 + 翻译）。苹果原生繁体歌词附带 `zh-Hans` 替换翻译时，会自动将主轨替换为简体逐字歌词而无需额外占用翻译轨。
 
 ### 页面 5：校时与状态
-- **逐曲逐源微调**：支持 `提前 0.5s`、`提前 0.1s`、`延后 0.1s`、`延后 0.5s` 与「重置校时」，范围 `±15.0 秒`，按「歌曲 + 歌词源」独立存储互不干扰。
-- **内置 SMTC 时延基准**：界面以 `默认（0.0 秒）` 展示相对偏移；底层已自动补偿 Windows Apple Music SMTC 播放时延（`apple_cache` / `amll` 默认提前 `1.2s`，第三方词源 `1.5s`）并消除 1.026s 整数秒跳变引起的时钟回拉。
+- **逐曲逐源微调与自动校时记忆**：支持 `-0.5s`、`-0.1s`、`+0.1s`、`+0.5s` 与「归零」，范围 `±15.0 秒`，按「歌曲 + 歌词源」独立存储；自动校时收敛后自动持久化至 `AutoTimingOffsets`（优先级：`用户手动 > 自动记忆 > 默认`，点击「归零」同时重置手动与自动记忆），再次播放同曲目开场即对齐并降频为 `1500ms` 低强度复检。
+- **平滑追赶与 SMTC 时延基准**：界面以 `默认（0.0 秒）` 展示相对偏移；底层已自动补偿 Windows Apple Music SMTC 播放时延（`apple_cache` / `amll` 默认提前 `1.2s`，第三方词源 `1.5s`），并通过 `SweepTimeSmoother` 对 UIA 自动校时、原生缓存热替换与时钟微纠偏做 0.5–0.8s 自然变速平滑追赶。
 - **运行状态详情**：展示当前播放源、快捷键占用告警（如 `Ctrl+Alt+L` 或 `Ctrl+Alt+Shift+L` 被占用）与配置读写状态。
 
 ---
@@ -138,24 +139,24 @@
 # 1. 构建新版本（自动生成 outputs/build-* 并同步根目录 Start.exe）
 .\scripts\Build.ps1
 
-# 2. 核心单元测试 + WPF UI 冒烟测试（179 项）
-.\scripts\Test.ps1 -BuildDirectory 'D:\ASUS\Documents\AM\outputs\build-stage4-timing-fix-20261130-230637'
+# 2. 核心单元测试 + WPF UI 冒烟测试（Core 77 + UI Smoke 109 = 186 项）
+.\scripts\Test.ps1 -BuildDirectory 'D:\ASUS\Documents\AM\outputs\build-timed-line-scroll-20261202-004932'
 
 # 3. 多源在线匹配离线模拟测试（54 项，不发起真实网络请求）
 .\scripts\TestOnline.ps1
 
-# 4. Stage 4 专项回归（Apple 缓存解析、防串歌、重校准、单行/竖排、Bevel 持久化等 77 项）
-.\tests\Stage4Regression.ps1 -BuildDirectory 'D:\ASUS\Documents\AM\outputs\build-stage4-timing-fix-20261130-230637'
+# 4. Stage 4 专项回归（Apple 缓存解析、防串歌、重校准、单行/竖排、Bevel/AutoTimingOffsets 持久化等 93 项）
+.\tests\Stage4Regression.ps1 -BuildDirectory 'D:\ASUS\Documents\AM\outputs\build-timed-line-scroll-20261202-004932'
 
-# 5. Stage 2 回归（126 项）、像素排版回归、持久化回归与待命生命周期回归
-.\tests\Stage2Regression.ps1 -BuildDirectory 'D:\ASUS\Documents\AM\outputs\build-stage4-timing-fix-20261130-230637'
-.\tests\OverlayRegression.ps1 -EvidenceDirectory '<Test.ps1 输出的 work\tests-* 目录>' -BuildDirectory 'D:\ASUS\Documents\AM\outputs\build-stage4-timing-fix-20261130-230637'
-.\tests\PreferencesRegression.ps1 -BuildDirectory 'D:\ASUS\Documents\AM\outputs\build-stage4-timing-fix-20261130-230637'
-.\tests\LifecycleRegression.ps1 -BuildDirectory 'D:\ASUS\Documents\AM\outputs\build-stage4-timing-fix-20261130-230637'
+# 5. Stage 2 回归、像素排版回归、持久化回归（22 项）与待命生命周期回归
+.\tests\Stage2Regression.ps1 -BuildDirectory 'D:\ASUS\Documents\AM\outputs\build-timed-line-scroll-20261202-004932'
+.\tests\OverlayRegression.ps1 -EvidenceDirectory '<Test.ps1 输出的 work\tests-* 目录>' -BuildDirectory 'D:\ASUS\Documents\AM\outputs\build-timed-line-scroll-20261202-004932'
+.\tests\PreferencesRegression.ps1 -BuildDirectory 'D:\ASUS\Documents\AM\outputs\build-timed-line-scroll-20261202-004932'
+.\tests\LifecycleRegression.ps1 -BuildDirectory 'D:\ASUS\Documents\AM\outputs\build-timed-line-scroll-20261202-004932'
 
 # 6. 小数秒时间轴精度测试与只读实机媒体会话探针
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\TimelinePrecision.ps1
-.\scripts\Integration.ps1 -BuildDirectory 'D:\ASUS\Documents\AM\outputs\build-stage4-timing-fix-20261130-230637'
+.\scripts\Integration.ps1 -BuildDirectory 'D:\ASUS\Documents\AM\outputs\build-timed-line-scroll-20261202-004932'
 .\scripts\Probe.ps1
 ```
 

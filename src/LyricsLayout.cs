@@ -29,6 +29,8 @@ namespace AMLyrics {
  }
 
  public static class KaraokeSweepMath {
+  public const double MaxTimedMarqueeDurationSeconds = 9.0;
+
   public static double ComputeFeatherWidth(double fontSize) {
    return Clamp(fontSize * 0.22, 4.5, 14.0);
   }
@@ -104,6 +106,41 @@ namespace AMLyrics {
    double maxShift = Math.Max(0, textWidth - viewportWidth + (strokeEnabled ? 2.0 : 0.0));
    double shift = Clamp(progressX - viewportWidth / 2.0, 0, maxShift);
    return shift <= 0 ? 0 : -shift;
+  }
+
+  public static double ComputeTimedLineScrollShift(double playbackSeconds, double lineStartSeconds, double lineEndSeconds, double viewportSpan, double contentSpan, bool strokeEnabled) {
+   if (!IsFinite(viewportSpan) || !IsFinite(contentSpan) || viewportSpan <= 0.0 || contentSpan <= viewportSpan) return 0.0;
+   double maxShift = Math.Max(0.0, contentSpan - viewportSpan + (strokeEnabled ? 2.0 : 0.0));
+   if (maxShift <= 0.0) return 0.0;
+   if (!IsFinite(playbackSeconds) || !IsFinite(lineStartSeconds) || !IsFinite(lineEndSeconds) || lineEndSeconds <= lineStartSeconds) return 0.0;
+
+   double effectiveDuration = Math.Min(lineEndSeconds - lineStartSeconds, MaxTimedMarqueeDurationSeconds);
+   if (effectiveDuration < 0.05) return 0.0;
+
+   double elapsed = playbackSeconds - lineStartSeconds;
+   if (elapsed <= 0.0) return 0.0;
+   if (elapsed >= effectiveDuration) return -maxShift;
+
+   double headHold = Clamp(effectiveDuration * 0.10, 0.12, 0.80);
+   double tailHold = Clamp(effectiveDuration * 0.12, 0.15, 1.00);
+   double holdSum = headHold + tailHold;
+   double maxHoldSum = effectiveDuration * 0.30;
+   if (holdSum > maxHoldSum && holdSum > 0.0) {
+    double scale = maxHoldSum / holdSum;
+    headHold *= scale;
+    tailHold *= scale;
+   }
+
+   double travel = Math.Max(0.05, effectiveDuration - headHold - tailHold);
+   if (elapsed <= headHold) return 0.0;
+   if (elapsed >= effectiveDuration - tailHold) return -maxShift;
+
+   double progress = Clamp((elapsed - headHold) / travel, 0.0, 1.0);
+   return progress <= 0.0 ? 0.0 : -progress * maxShift;
+  }
+
+  static bool IsFinite(double value) {
+   return !double.IsNaN(value) && !double.IsInfinity(value);
   }
 
   static double Clamp(double value, double minimum, double maximum) {
@@ -368,6 +405,8 @@ namespace AMLyrics {
   bool strokeEnabled = true;
   bool motionStrokeEnabled = true;
   bool motionWordDriven;
+  bool motionTimedLineDriven;
+  bool motionPrimaryTrack;
   LyricsOrientation motionOrientation = LyricsOrientation.Horizontal;
   bool shadowEnabled = true;
   bool alignInkToTop;
@@ -399,6 +438,11 @@ namespace AMLyrics {
   double activeWordProgress;
   double wordShiftX;
   double wordShiftY;
+  double lineStartSeconds = double.NaN;
+  double lineEndSeconds = double.NaN;
+  bool hasTimedLineWindow;
+  double timedLineShiftX;
+  double timedLineShiftY;
   double currentFloatOffsetY;
   double currentSwellScale = 1.0;
 
@@ -445,7 +489,13 @@ namespace AMLyrics {
   }
   public bool IsPrimaryTrack {
    get { return isPrimaryTrack; }
-   set { if (isPrimaryTrack != value) { isPrimaryTrack = value; RefreshLayout(); } }
+   set {
+    if (isPrimaryTrack != value) {
+     isPrimaryTrack = value;
+     hasTimedLineWindow = ComputeHasTimedLineWindow(lineStartSeconds, lineEndSeconds);
+     RefreshLayout();
+    }
+   }
   }
   public Color HighlightStartColor {
    get { return highlightStartColor; }
@@ -501,6 +551,12 @@ namespace AMLyrics {
    set { if (alignInkToTop != value) { alignInkToTop = value; InvalidateVisual(); } }
   }
   internal bool HasActiveWordTiming { get { return isPrimaryTrack && wordSpans.Length > 0; } }
+  internal bool HasTimedLineScroll {
+   get { return isPrimaryTrack && wordSpans.Length == 0 && hasTimedLineWindow && Presentation != null && Presentation.Mode == LyricsLongLineMode.Marquee; }
+  }
+  internal bool NeedsHighRefreshRender {
+   get { return HasActiveWordTiming || HasTimedLineScroll; }
+  }
   internal double CurrentProgressX { get { return currentProgressX; } }
   internal double DesiredContentWidth { get { return desiredContentWidth; } }
   internal double VerticalContentHeight { get { return verticalContentHeight; } }
@@ -508,13 +564,17 @@ namespace AMLyrics {
   internal double CurrentShiftX {
    get {
     if (orientation != LyricsOrientation.Horizontal || Presentation == null || Presentation.Mode != LyricsLongLineMode.Marquee) return 0;
-    return isPrimaryTrack && wordSpans.Length > 0 ? wordShiftX : shift.X;
+    if (isPrimaryTrack && wordSpans.Length > 0) return wordShiftX;
+    if (isPrimaryTrack && hasTimedLineWindow) return timedLineShiftX;
+    return shift.X;
    }
   }
   internal double CurrentShiftY {
    get {
     if (orientation != LyricsOrientation.Vertical || Presentation == null || Presentation.Mode != LyricsLongLineMode.Marquee) return 0;
-    return isPrimaryTrack && wordSpans.Length > 0 ? wordShiftY : shift.Y;
+    if (isPrimaryTrack && wordSpans.Length > 0) return wordShiftY;
+    if (isPrimaryTrack && hasTimedLineWindow) return timedLineShiftY;
+    return shift.Y;
    }
   }
   internal int ComputedWordSpanCount { get { return wordSpans.Length; } }
@@ -535,6 +595,45 @@ namespace AMLyrics {
    playbackSeconds = double.IsNaN(seconds) || double.IsInfinity(seconds) ? 0 : Math.Max(0, seconds);
    UpdatePlaybackState();
    InvalidateVisual();
+  }
+
+  public void SetLineTimeWindow(double startSeconds, double endSeconds) {
+   bool nextHasWindow = ComputeHasTimedLineWindow(startSeconds, endSeconds);
+   bool startSame = (double.IsNaN(lineStartSeconds) && double.IsNaN(startSeconds)) || lineStartSeconds == startSeconds;
+   bool endSame = (double.IsNaN(lineEndSeconds) && double.IsNaN(endSeconds)) || lineEndSeconds == endSeconds;
+   if (startSame && endSame && hasTimedLineWindow == nextHasWindow) return;
+
+   lineStartSeconds = startSeconds;
+   lineEndSeconds = endSeconds;
+   hasTimedLineWindow = nextHasWindow;
+
+   bool nextTimedLineDriven = isPrimaryTrack && wordSpans.Length == 0 && hasTimedLineWindow;
+   if (motionTimedLineDriven != nextTimedLineDriven) {
+    UpdateMotion();
+   }
+   UpdatePlaybackState();
+   InvalidateVisual();
+  }
+
+  public void ClearLineTimeWindow() {
+   if (double.IsNaN(lineStartSeconds) && double.IsNaN(lineEndSeconds) && !hasTimedLineWindow && timedLineShiftX == 0 && timedLineShiftY == 0) {
+    return;
+   }
+   lineStartSeconds = double.NaN;
+   lineEndSeconds = double.NaN;
+   hasTimedLineWindow = false;
+   if (motionTimedLineDriven) {
+    UpdateMotion();
+   }
+   UpdatePlaybackState();
+   InvalidateVisual();
+  }
+
+  bool ComputeHasTimedLineWindow(double startSeconds, double endSeconds) {
+   return isPrimaryTrack &&
+          !double.IsNaN(startSeconds) && !double.IsInfinity(startSeconds) &&
+          !double.IsNaN(endSeconds) && !double.IsInfinity(endSeconds) &&
+          endSeconds > startSeconds;
   }
 
   void RefreshLayout() { InvalidateMeasure(); InvalidateVisual(); }
@@ -609,7 +708,8 @@ namespace AMLyrics {
 
    desiredContentWidth = Math.Max(naturalLineWidth, bgNaturalWidth);
    bool nextWordDriven = isPrimaryTrack && wordSpans.Length > 0;
-   if (previous == null || previous.Text != Presentation.Text || previous.Mode != Presentation.Mode || previous.Overflow != Presentation.Overflow || previous.FontSize != Presentation.FontSize || motionStrokeEnabled != strokeEnabled || motionWordDriven != nextWordDriven || motionOrientation != orientation) UpdateMotion();
+   bool nextTimedLineDriven = isPrimaryTrack && wordSpans.Length == 0 && hasTimedLineWindow;
+   if (previous == null || previous.Text != Presentation.Text || previous.Mode != Presentation.Mode || previous.Overflow != Presentation.Overflow || previous.FontSize != Presentation.FontSize || motionStrokeEnabled != strokeEnabled || motionWordDriven != nextWordDriven || motionTimedLineDriven != nextTimedLineDriven || motionPrimaryTrack != isPrimaryTrack || motionOrientation != orientation) UpdateMotion();
    UpdatePlaybackState();
    double nominalHeight = Math.Ceiling(requested.Height * dpi.DpiScaleY + 2) / dpi.DpiScaleY + extraTopPadding;
    double primaryTotalHeight = Math.Max(drawingHeight, nominalHeight);
@@ -674,7 +774,8 @@ namespace AMLyrics {
    }
 
    bool nextWordDriven = isPrimaryTrack && wordSpans.Length > 0;
-   if (previous == null || previous.Text != Presentation.Text || previous.Mode != Presentation.Mode || previous.Overflow != Presentation.Overflow || previous.FontSize != Presentation.FontSize || motionStrokeEnabled != strokeEnabled || motionWordDriven != nextWordDriven || motionOrientation != orientation) UpdateMotion();
+   bool nextTimedLineDriven = isPrimaryTrack && wordSpans.Length == 0 && hasTimedLineWindow;
+   if (previous == null || previous.Text != Presentation.Text || previous.Mode != Presentation.Mode || previous.Overflow != Presentation.Overflow || previous.FontSize != Presentation.FontSize || motionStrokeEnabled != strokeEnabled || motionWordDriven != nextWordDriven || motionTimedLineDriven != nextTimedLineDriven || motionPrimaryTrack != isPrimaryTrack || motionOrientation != orientation) UpdateMotion();
    UpdatePlaybackState();
    return new Size(verticalColumnWidth, viewportHeight);
   }
@@ -810,12 +911,30 @@ namespace AMLyrics {
 
   protected override Size ArrangeOverride(Size arrangeBounds) {
    Size arranged = base.ArrangeOverride(arrangeBounds);
-   if (isPrimaryTrack && wordSpans.Length > 0 && Presentation != null && Presentation.Mode == LyricsLongLineMode.Marquee) {
-    if (orientation == LyricsOrientation.Vertical) {
-     wordShiftY = KaraokeSweepMath.ComputeActiveWordShiftX(currentProgressX, arranged.Height, verticalContentHeight, strokeEnabled);
+   if (isPrimaryTrack && Presentation != null && Presentation.Mode == LyricsLongLineMode.Marquee) {
+    if (wordSpans.Length > 0) {
+     if (orientation == LyricsOrientation.Vertical) {
+      wordShiftY = KaraokeSweepMath.ComputeActiveWordShiftX(currentProgressX, arranged.Height, verticalContentHeight, strokeEnabled);
+     } else {
+      wordShiftX = KaraokeSweepMath.ComputeActiveWordShiftX(currentProgressX, arranged.Width, textWidth, strokeEnabled);
+     }
+     timedLineShiftX = 0;
+     timedLineShiftY = 0;
+    } else if (hasTimedLineWindow) {
+     if (orientation == LyricsOrientation.Vertical) {
+      timedLineShiftY = KaraokeSweepMath.ComputeTimedLineScrollShift(playbackSeconds, lineStartSeconds, lineEndSeconds, arranged.Height, verticalContentHeight, strokeEnabled);
+      timedLineShiftX = 0;
+     } else {
+      timedLineShiftX = KaraokeSweepMath.ComputeTimedLineScrollShift(playbackSeconds, lineStartSeconds, lineEndSeconds, arranged.Width, textWidth, strokeEnabled);
+      timedLineShiftY = 0;
+     }
     } else {
-     wordShiftX = KaraokeSweepMath.ComputeActiveWordShiftX(currentProgressX, arranged.Width, textWidth, strokeEnabled);
+     timedLineShiftX = 0;
+     timedLineShiftY = 0;
     }
+   } else {
+    timedLineShiftX = 0;
+    timedLineShiftY = 0;
    }
    return arranged;
   }
@@ -823,12 +942,14 @@ namespace AMLyrics {
   void UpdateMotion() {
    motionStrokeEnabled = strokeEnabled;
    motionWordDriven = isPrimaryTrack && wordSpans.Length > 0;
+   motionTimedLineDriven = isPrimaryTrack && wordSpans.Length == 0 && hasTimedLineWindow;
+   motionPrimaryTrack = isPrimaryTrack;
    motionOrientation = orientation;
    shift.BeginAnimation(TranslateTransform.XProperty, null);
    shift.BeginAnimation(TranslateTransform.YProperty, null);
    shift.X = 0;
    shift.Y = 0;
-   if (Presentation.Mode == LyricsLongLineMode.Marquee && !motionWordDriven) {
+   if (Presentation != null && Presentation.Mode == LyricsLongLineMode.Marquee && isPrimaryTrack && !motionWordDriven && !motionTimedLineDriven) {
     var animation = new DoubleAnimation(0, -(Presentation.Overflow + (strokeEnabled ? 2 : 0)), Presentation.MotionDuration) {
      AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever,
      BeginTime = TimeSpan.FromMilliseconds(450)
@@ -842,7 +963,19 @@ namespace AMLyrics {
   }
 
   void UpdatePlaybackState() {
-   if (!isPrimaryTrack || wordSpans.Length == 0 || Presentation == null) {
+   if (!isPrimaryTrack || Presentation == null) {
+    currentProgressX = 0;
+    activeWordIndex = -1;
+    activeWordProgress = 0;
+    wordShiftX = 0;
+    wordShiftY = 0;
+    timedLineShiftX = 0;
+    timedLineShiftY = 0;
+    currentFloatOffsetY = 0;
+    currentSwellScale = 1.0;
+    return;
+   }
+   if (wordSpans.Length == 0) {
     currentProgressX = 0;
     activeWordIndex = -1;
     activeWordProgress = 0;
@@ -850,8 +983,24 @@ namespace AMLyrics {
     wordShiftY = 0;
     currentFloatOffsetY = 0;
     currentSwellScale = 1.0;
+    if (hasTimedLineWindow && Presentation.Mode == LyricsLongLineMode.Marquee) {
+     if (orientation == LyricsOrientation.Vertical) {
+      double viewportH = ActualHeight > 0 ? ActualHeight : lastMeasureHeight;
+      timedLineShiftY = KaraokeSweepMath.ComputeTimedLineScrollShift(playbackSeconds, lineStartSeconds, lineEndSeconds, viewportH, verticalContentHeight, strokeEnabled);
+      timedLineShiftX = 0;
+     } else {
+      double viewportW = ActualWidth > 0 ? ActualWidth : lastMeasureWidth;
+      timedLineShiftX = KaraokeSweepMath.ComputeTimedLineScrollShift(playbackSeconds, lineStartSeconds, lineEndSeconds, viewportW, textWidth, strokeEnabled);
+      timedLineShiftY = 0;
+     }
+    } else {
+     timedLineShiftX = 0;
+     timedLineShiftY = 0;
+    }
     return;
    }
+   timedLineShiftX = 0;
+   timedLineShiftY = 0;
    int nextActiveIndex;
    double nextActiveProgress;
    double totalSpan = orientation == LyricsOrientation.Vertical ? verticalContentHeight : textWidth;
@@ -926,7 +1075,9 @@ namespace AMLyrics {
    };
 
    if (wordSpans.Length == 0) {
-    double lineX = Presentation.Mode == LyricsLongLineMode.Marquee ? shift.X : ResolveHorizontalX(textWidth);
+    double lineX = Presentation.Mode == LyricsLongLineMode.Marquee
+     ? (hasTimedLineWindow ? timedLineShiftX : shift.X)
+     : ResolveHorizontalX(textWidth);
     RenderStaticLine(drawingContext, lineX, y, playedBrush, outline, shadowBrush, wordGlowEnabled);
    } else {
     double x = Presentation.Mode == LyricsLongLineMode.Marquee
@@ -990,9 +1141,13 @@ namespace AMLyrics {
   void RenderVerticalMode(DrawingContext drawingContext) {
    double y;
    if (Presentation.Mode == LyricsLongLineMode.Marquee) {
-    y = isPrimaryTrack && wordSpans.Length > 0
-     ? KaraokeSweepMath.ComputeActiveWordShiftX(currentProgressX, ActualHeight, verticalContentHeight, strokeEnabled)
-     : shift.Y;
+    if (isPrimaryTrack && wordSpans.Length > 0) {
+     y = KaraokeSweepMath.ComputeActiveWordShiftX(currentProgressX, ActualHeight, verticalContentHeight, strokeEnabled);
+    } else if (isPrimaryTrack && hasTimedLineWindow) {
+     y = timedLineShiftY;
+    } else {
+     y = shift.Y;
+    }
    } else if (Presentation.Mode == LyricsLongLineMode.Ellipsis) {
     y = 0;
    } else {

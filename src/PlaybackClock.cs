@@ -260,4 +260,115 @@ namespace AMLyrics {
    return value;
   }
  }
+
+ public sealed class SweepTimeSmoother {
+  public const double SnapThresholdSeconds = 2.5;
+  public const double LockDeadbandSeconds = 0.004;
+  public const double TimeConstantSeconds = 0.22;
+  public const double MinSpeedFactor = 0.45;
+  public const double MaxSpeedFactor = 1.85;
+
+  const double MaxDeltaSeconds = 0.25;
+
+  readonly Func<double> monotonicSeconds;
+  bool initialized;
+  double renderedPosition;
+  double lastTarget;
+  double lastMonoSeconds;
+
+  public SweepTimeSmoother() : this(DefaultMonotonicSeconds) {}
+
+  public SweepTimeSmoother(Func<double> monotonicSecondsProvider) {
+   monotonicSeconds = monotonicSecondsProvider ?? DefaultMonotonicSeconds;
+  }
+
+  public double CurrentPosition {
+   get { return renderedPosition; }
+  }
+
+  public bool IsConverging {
+   get { return initialized && Math.Abs(lastTarget - renderedPosition) >= LockDeadbandSeconds; }
+  }
+
+  public void Reset() {
+   initialized = false;
+   renderedPosition = 0.0;
+   lastTarget = 0.0;
+   lastMonoSeconds = 0.0;
+  }
+
+  public double SnapTo(double targetPosition) {
+   double safeTarget = SanitizePosition(targetPosition);
+   renderedPosition = safeTarget;
+   lastTarget = safeTarget;
+   lastMonoSeconds = SafeMonotonicSeconds();
+   initialized = true;
+   return renderedPosition;
+  }
+
+  public double Advance(double targetPosition, double playbackRate, bool isPlaying, bool snapImmediate) {
+   double safeTarget = SanitizePosition(targetPosition);
+   if (!initialized || snapImmediate || !isPlaying || Math.Abs(safeTarget - renderedPosition) >= SnapThresholdSeconds) {
+    return SnapTo(safeTarget);
+   }
+
+   double monoNow = SafeMonotonicSeconds();
+   double dt = monoNow - lastMonoSeconds;
+   lastMonoSeconds = monoNow;
+   lastTarget = safeTarget;
+
+   if (dt <= 0.0) {
+    return renderedPosition;
+   }
+   if (dt > MaxDeltaSeconds) {
+    dt = MaxDeltaSeconds;
+   }
+
+   double safeRate = SanitizeRate(playbackRate);
+   double baseAdvance = dt * safeRate;
+   double predicted = renderedPosition + baseAdvance;
+   double error = safeTarget - predicted;
+
+   if (Math.Abs(error) < LockDeadbandSeconds) {
+    renderedPosition = safeTarget;
+    return renderedPosition;
+   }
+
+   double corr = error * (1.0 - Math.Exp(-dt / TimeConstantSeconds));
+   double step = baseAdvance + corr;
+   double minStep = baseAdvance * MinSpeedFactor;
+   double maxStep = baseAdvance * MaxSpeedFactor;
+   if (step < minStep) step = minStep;
+   else if (step > maxStep) step = maxStep;
+
+   double nextPosition = renderedPosition + step;
+   if (error > 0.0 && nextPosition > safeTarget) {
+    nextPosition = safeTarget;
+   } else if (error < 0.0 && nextPosition < safeTarget) {
+    nextPosition = safeTarget;
+   }
+
+   renderedPosition = SanitizePosition(nextPosition);
+   return renderedPosition;
+  }
+
+  static double DefaultMonotonicSeconds() {
+   return Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
+  }
+
+  double SafeMonotonicSeconds() {
+   double value = monotonicSeconds();
+   return (double.IsNaN(value) || double.IsInfinity(value)) ? 0.0 : value;
+  }
+
+  static double SanitizePosition(double value) {
+   if (double.IsNaN(value) || double.IsInfinity(value) || value < 0.0) return 0.0;
+   return value;
+  }
+
+  static double SanitizeRate(double value) {
+   if (double.IsNaN(value) || double.IsInfinity(value) || value <= 0.0) return 1.0;
+   return value;
+  }
+ }
 }

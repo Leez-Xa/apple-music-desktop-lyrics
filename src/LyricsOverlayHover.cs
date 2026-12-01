@@ -19,7 +19,7 @@ namespace AMLyrics {
    return source != null && IsHandleCloaked(source.Handle);
   }
 
-  internal static bool IsPointerInside(Window window, FrameworkElement toolbarSurface = null) {
+  internal static bool IsPointerInside(Window window, FrameworkElement toolbarSurface = null, double activeHorizontalWidthDip = double.NaN) {
    if (window == null || !window.IsVisible || window.WindowState == WindowState.Minimized) return false;
 
    var source = PresentationSource.FromVisual(window) as HwndSource;
@@ -29,7 +29,27 @@ namespace AMLyrics {
    ScreenPoint pointer;
    ScreenRect bounds;
    if (!GetCursorPos(out pointer) || !GetWindowRect(source.Handle, out bounds)) return false;
-   if (Contains(bounds, pointer)) return true;
+
+   ScreenRect hitBounds = bounds;
+   if (!double.IsNaN(activeHorizontalWidthDip) && !double.IsInfinity(activeHorizontalWidthDip) && activeHorizontalWidthDip > 0) {
+    double scaleX = 1.0;
+    if (source.CompositionTarget != null) {
+     double m11 = source.CompositionTarget.TransformToDevice.M11;
+     if (!double.IsNaN(m11) && !double.IsInfinity(m11) && m11 > 0) {
+      scaleX = m11;
+     }
+    }
+    int windowWidthPx = Math.Max(0, bounds.Right - bounds.Left);
+    double scaledWidth = Math.Round(activeHorizontalWidthDip * scaleX);
+    int requestedWpx = scaledWidth >= windowWidthPx ? windowWidthPx : Math.Max(1, (int)scaledWidth);
+    int activeWpx = Math.Min(windowWidthPx, requestedWpx);
+    int centerX = bounds.Left + (bounds.Right - bounds.Left) / 2;
+    hitBounds.Left = centerX - activeWpx / 2;
+    hitBounds.Right = hitBounds.Left + activeWpx;
+    hitBounds.Top = bounds.Top;
+    hitBounds.Bottom = bounds.Bottom;
+   }
+   if (Contains(hitBounds, pointer)) return true;
 
    if (toolbarSurface == null || !toolbarSurface.IsVisible) return false;
    var toolbarSource = PresentationSource.FromVisual(toolbarSurface) as HwndSource;

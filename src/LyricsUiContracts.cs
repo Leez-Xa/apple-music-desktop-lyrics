@@ -184,7 +184,7 @@ namespace AMLyrics {
    if (string.IsNullOrWhiteSpace(HighlightEndHex)) HighlightEndHex = "#00F0FF";
    if (string.IsNullOrWhiteSpace(ForegroundHex)) ForegroundHex = "#F4F8FF";
    if (string.IsNullOrWhiteSpace(FontFamilyName)) FontFamilyName = "Segoe UI";
-   if (string.IsNullOrWhiteSpace(FontWeightName)) FontWeightName = "常规";
+   FontWeightName = NormalizeFontWeightName(FontWeightName);
    if (string.IsNullOrWhiteSpace(StrokeHex)) StrokeHex = "#140B24";
    AnimationFps = (AnimationFps > 0 && AnimationFps <= 60) ? 60 : 120;
    CustomColors = NormalizeCustomColors(CustomColors);
@@ -200,6 +200,13 @@ namespace AMLyrics {
      ColorPresetName = preset.Name;
     }
    }
+  }
+
+  static string NormalizeFontWeightName(string value) {
+   string trimmed = string.IsNullOrWhiteSpace(value) ? "" : value.Trim();
+   if (trimmed == "细体") return "细体";
+   if (trimmed == "粗体" || trimmed == "半粗") return "粗体";
+   return "常规";
   }
 
   static double Clamp(double value, double minimum, double maximum) {
@@ -221,6 +228,7 @@ namespace AMLyrics {
   public string ScreenDeviceName = "";
   public LyricsDisplaySettings Display = new LyricsDisplaySettings();
   public Dictionary<string,double> TimingOffsets = new Dictionary<string,double>();
+  public Dictionary<string,double> AutoTimingOffsets = new Dictionary<string,double>();
   public Dictionary<string,int> PreferredLrclibIds = new Dictionary<string,int>();
   public Dictionary<string,string> PreferredSources = new Dictionary<string,string>();
 
@@ -231,6 +239,7 @@ namespace AMLyrics {
     ScreenDeviceName = ScreenDeviceName ?? "",
     Display = Display == null ? new LyricsDisplaySettings() : Display.Clone(),
     TimingOffsets = TimingOffsets == null ? new Dictionary<string,double>() : new Dictionary<string,double>(TimingOffsets),
+    AutoTimingOffsets = AutoTimingOffsets == null ? new Dictionary<string,double>() : new Dictionary<string,double>(AutoTimingOffsets),
     PreferredLrclibIds = NormalizePreferredLrclibIds(PreferredLrclibIds),
     PreferredSources = NormalizePreferredSources(PreferredSources)
    };
@@ -241,6 +250,7 @@ namespace AMLyrics {
    if (Display == null) Display = new LyricsDisplaySettings();
    Display.Normalize();
    TimingOffsets = LyricTiming.NormalizeOffsets(TimingOffsets);
+   AutoTimingOffsets = LyricTiming.NormalizeOffsets(AutoTimingOffsets);
    PreferredLrclibIds = NormalizePreferredLrclibIds(PreferredLrclibIds);
    PreferredSources = NormalizePreferredSources(PreferredSources);
   }

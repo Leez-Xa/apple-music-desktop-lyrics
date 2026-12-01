@@ -59,6 +59,7 @@ namespace AMLyrics {
   public const double MaxOffsetSeconds = DefaultLeadSeconds + MaxRelativeOffsetSeconds;
   const double GlobalMinOffsetSeconds = -MaxRelativeOffsetSeconds;
   Dictionary<string,double> offsets = new Dictionary<string,double>();
+  Dictionary<string,double> autoOffsets = new Dictionary<string,double>();
   public static string ComposeKey(string trackKey, string providerId) {
    string baseKey = trackKey ?? "";
    if (string.IsNullOrWhiteSpace(providerId)) return baseKey;
@@ -81,6 +82,7 @@ namespace AMLyrics {
     string composed = ComposeKey(trackKey, providerId);
     if (offsets.TryGetValue(composed, out value)) return value;
     if (!string.Equals(composed, trackKey, StringComparison.Ordinal) && offsets.TryGetValue(trackKey, out value)) return value;
+    if (autoOffsets.TryGetValue(composed, out value)) return value;
    }
    return GetDefaultLeadSeconds(providerId);
   }
@@ -135,13 +137,34 @@ namespace AMLyrics {
    string composed = ComposeKey(trackKey, providerId);
    return offsets.ContainsKey(composed) || offsets.ContainsKey(trackKey);
   }
+  public bool HasAutoOffset(string trackKey, string providerId) {
+   if (string.IsNullOrWhiteSpace(trackKey)) return false;
+   return autoOffsets.ContainsKey(ComposeKey(trackKey, providerId));
+  }
+  public bool TryReadAutoOffset(string trackKey, string providerId, out double value) {
+   value = 0;
+   if (string.IsNullOrWhiteSpace(trackKey)) return false;
+   return autoOffsets.TryGetValue(ComposeKey(trackKey, providerId), out value);
+  }
+  public double SetAutoOffset(string trackKey, string providerId, double absoluteSeconds) {
+   if (string.IsNullOrWhiteSpace(trackKey) || !IsFinite(absoluteSeconds)) {
+    return Read(trackKey, providerId);
+   }
+   double value = Math.Round(ClampOffsetForProvider(absoluteSeconds, providerId), 2);
+   autoOffsets[ComposeKey(trackKey, providerId)] = value;
+   return value;
+  }
   public void Reset(string key) { if (key != null) offsets.Remove(key); }
   public void Reset(string trackKey, string providerId) {
    if (trackKey == null) return;
-   offsets.Remove(ComposeKey(trackKey, providerId));
+   string composed = ComposeKey(trackKey, providerId);
+   offsets.Remove(composed);
+   autoOffsets.Remove(composed);
   }
   public Dictionary<string,double> ReadOffsets() { return new Dictionary<string,double>(offsets); }
   public void LoadOffsets(IDictionary<string,double> values) { offsets = NormalizeOffsets(values); }
+  public Dictionary<string,double> ReadAutoOffsets() { return new Dictionary<string,double>(autoOffsets); }
+  public void LoadAutoOffsets(IDictionary<string,double> values) { autoOffsets = NormalizeOffsets(values); }
   internal static Dictionary<string,double> NormalizeOffsets(IDictionary<string,double> values) {
    var normalized = new Dictionary<string,double>();
    if (values == null) return normalized;

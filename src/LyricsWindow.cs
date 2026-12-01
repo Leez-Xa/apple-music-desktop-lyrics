@@ -27,6 +27,7 @@ namespace AMLyrics {
   readonly AppleMusicNativeLyricsService nativeLyrics;
   readonly LyricTiming timing = new LyricTiming();
   readonly PlaybackClock playbackClock = new PlaybackClock();
+  readonly SweepTimeSmoother sweepSmoother = new SweepTimeSmoother();
   readonly LyricsAutoCalibrator autoCalibrator = new LyricsAutoCalibrator();
   readonly LyricsDisplaySettings displaySettings = new LyricsDisplaySettings();
   readonly LyricsOverlayChrome overlayChrome;
@@ -44,11 +45,14 @@ namespace AMLyrics {
   bool renderingSubscribed;
   long lastRenderTimestamp;
   double currentActiveOffset;
+  double currentPlaybackRate = 1.0;
   LyricDocument currentActiveDoc;
   bool nativeCacheWatching;
   LyricsOrientation? appliedOrientation;
   double userMaxWidth = LyricsLayoutMetrics.DefaultWidth;
-  DateTime lastAdaptiveWidthStepUtc = DateTime.UtcNow;
+  readonly TranslateTransform currentLineSlideTransform = new TranslateTransform();
+  string lastAnimatedTrackKey = "";
+  string lastAnimatedLineText = "";
   DateTime? pausedIdleSinceUtc;
   bool autoFadedOut;
   string configurationNotice = string.Empty;
@@ -98,8 +102,10 @@ namespace AMLyrics {
   double resizeStartFontSize;
   double resizeStartVerticalHeight;
   Task pendingSelection = Task.FromResult(0);
+  [StructLayout(LayoutKind.Sequential)] struct NativeRect { public int Left; public int Top; public int Right; public int Bottom; }
   [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr hwnd, int id, uint modifiers, uint key);
   [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr hwnd, int id);
+  [DllImport("user32.dll", SetLastError = true)] static extern bool GetWindowRect(IntPtr hWnd, out NativeRect lpRect);
   static Brush Brush(string hex) { var b = (SolidColorBrush)new BrushConverter().ConvertFromString(hex); b.Freeze(); return b; }
   static System.Drawing.Icon LoadAppTrayIcon() {
    try {
@@ -135,11 +141,30 @@ namespace AMLyrics {
 
    overlayChrome = new LyricsOverlayChrome();
    settingsPanel = new LyricsSettingsPanel(RetryLyrics, () => { var ignored = ImportAsync(); }, (delta) => ChangeTiming(delta, false), () => ChangeTiming(0, true), () => { var ignored = SwitchLyricsVersionAsync(); });
+   if (smokeMode) settingsPanel.AutoCloseOnDeactivate = false;
    hitTestBridge = new LyricsHitTestBridge(this);
+   hitTestBridge.PassThroughScreenPoint = (screenX, screenY) => {
+    if (!IsPureAdaptiveWidthActive || resizing || dragging || settingsPanel.IsOpen || overlayChrome.IsLocked || !IsVisible) return false;
+    double visW = overlayChrome.ReadRenderedFrameWidth();
+    if (double.IsNaN(visW) || double.IsInfinity(visW) || visW <= 0) return false;
+    IntPtr hwnd = handle != IntPtr.Zero ? handle : new WindowInteropHelper(this).Handle;
+    if (hwnd == IntPtr.Zero) return false;
+    NativeRect rect;
+    if (!GetWindowRect(hwnd, out rect)) return false;
+    double scaleX, scaleY;
+    if (!TryGetDpiScale(hwnd, out scaleX, out scaleY)) scaleX = 1.0;
+    double centerPx = (rect.Left + rect.Right) / 2.0;
+    int halfPx = (int)Math.Ceiling((visW + 10.0) * scaleX / 2.0);
+    return screenX < centerPx - halfPx || screenX > centerPx + halfPx;
+   };
    overlayChrome.PreviousRequested += (s,e) => { WakeFromAutoFade(); SendSmtcCommand("prev"); };
    overlayChrome.PlayPauseRequested += (s,e) => { WakeFromAutoFade(); SendSmtcCommand("toggle"); };
    overlayChrome.NextRequested += (s,e) => { WakeFromAutoFade(); SendSmtcCommand("next"); };
-   overlayChrome.SettingsRequested += (s,e) => { WakeFromAutoFade(); if (settingsPanel.IsOpen) CloseSettings(); else OpenSettings(); };
+   overlayChrome.SettingsRequested += (s,e) => {
+    WakeFromAutoFade();
+    if (!settingsPanel.IsOpen && settingsPanel.WasJustDismissedByDeactivate()) return;
+    if (settingsPanel.IsOpen) CloseSettings(); else OpenSettings();
+   };
    overlayChrome.ToggleLockRequested += (s,e) => { WakeFromAutoFade(); SetLocked(!overlayChrome.IsLocked); };
    overlayChrome.CloseRequested += (s,e) => SetEnabled(false);
    settingsPanel.DismissRequested += (s,e) => CloseSettings();
@@ -155,6 +180,7 @@ namespace AMLyrics {
    }
 
    current.IsPrimaryTrack = true;
+   current.RenderTransform = currentLineSlideTransform;
    next.IsPrimaryTrack = false;
    third.IsPrimaryTrack = false;
    current.ForegroundBrush = Ink; current.LyricsFontWeight = FontWeights.SemiBold;
@@ -250,15 +276,15 @@ namespace AMLyrics {
      overlayChrome.SetHovered(false);
      SetHighRefreshRendering(false);
     } else {
-     UpdateTimerInterval(lastTrackIsPlaying, current.HasActiveWordTiming);
+     UpdateTimerInterval(lastTrackIsPlaying, current.NeedsHighRefreshRender);
     }
    };
    SizeChanged += (s,e) => {
     if (e.HeightChanged || e.WidthChanged) KeepWindowVisible();
-    if (settingsPanel.IsOpen) { overlayChrome.RepositionToolbar(); }
+    overlayChrome.RepositionToolbar();
    };
    LocationChanged += (s,e) => {
-    if (settingsPanel.IsOpen) { overlayChrome.RepositionToolbar(); }
+    overlayChrome.RepositionToolbar();
    };
    Loaded += (s,e) => {
     InitializeStartupState();
@@ -311,6 +337,8 @@ namespace AMLyrics {
   }
   internal void StartResizeSession(ResizeEdge edge, Point startScreen) {
    resizing = true; resizingEdge = edge;
+   overlayChrome.SetAdaptiveFrameWidth(double.NaN, false, displaySettings.AnimationFps);
+   ResetResizeHandleMargins();
    resizeStartWidth = ActualWidth > 0 ? ActualWidth : (double.IsNaN(Width) ? userMaxWidth : Width);
    resizeStartLeft = Left;
    resizeStartRight = Left + resizeStartWidth;
@@ -386,6 +414,7 @@ namespace AMLyrics {
    overlayChrome.SetResizing(false);
    if (releaseCapture) Mouse.Capture(null);
    KeepWindowVisible(); SavePreferences(); UpdateHoverChrome();
+   if (IsPureAdaptiveWidthActive) ApplyAdaptiveWidthStep(0);
   }
   internal bool ShouldStartVisible { get { return smokeMode || userEnabled; } }
   internal void InitializeStartupState() {
@@ -495,27 +524,69 @@ namespace AMLyrics {
      displaySettings.BackgroundOpacity <= 0.001;
    }
   }
+  void ResetResizeHandleMargins() {
+   leftResizeHandle.Margin = new Thickness(0);
+   rightResizeHandle.Margin = new Thickness(0);
+   topResizeHandle.Margin = new Thickness(8, 0, 8, 0);
+   bottomResizeHandle.Margin = new Thickness(8, 0, 8, 0);
+  }
+  internal void ResetLineSwitchAnimation() {
+   current.BeginAnimation(UIElement.OpacityProperty, null);
+   current.Opacity = 1.0;
+   currentLineSlideTransform.BeginAnimation(TranslateTransform.XProperty, null);
+   currentLineSlideTransform.BeginAnimation(TranslateTransform.YProperty, null);
+   currentLineSlideTransform.X = 0;
+   currentLineSlideTransform.Y = 0;
+  }
+  internal void TriggerLineSwitchAnimation() {
+   if (smokeMode || !SystemParameters.ClientAreaAnimation || !IsVisible) {
+    ResetLineSwitchAnimation();
+    return;
+   }
+   int fps = displaySettings.AnimationFps <= 60 ? 60 : 120;
+   var opAnim = new DoubleAnimation(0.38, 1.0, TimeSpan.FromMilliseconds(180)) {
+    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+   };
+   Timeline.SetDesiredFrameRate(opAnim, fps);
+   current.BeginAnimation(UIElement.OpacityProperty, opAnim, HandoffBehavior.SnapshotAndReplace);
+   bool vertical = displaySettings.Orientation == LyricsOrientation.Vertical;
+   if (vertical) {
+    currentLineSlideTransform.BeginAnimation(TranslateTransform.YProperty, null);
+    currentLineSlideTransform.Y = 0;
+    var slideX = new DoubleAnimation(-6.0, 0.0, TimeSpan.FromMilliseconds(200)) {
+     EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+    };
+    Timeline.SetDesiredFrameRate(slideX, fps);
+    currentLineSlideTransform.BeginAnimation(TranslateTransform.XProperty, slideX, HandoffBehavior.SnapshotAndReplace);
+   } else {
+    currentLineSlideTransform.BeginAnimation(TranslateTransform.XProperty, null);
+    currentLineSlideTransform.X = 0;
+    var slideY = new DoubleAnimation(6.0, 0.0, TimeSpan.FromMilliseconds(200)) {
+     EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+    };
+    Timeline.SetDesiredFrameRate(slideY, fps);
+    currentLineSlideTransform.BeginAnimation(TranslateTransform.YProperty, slideY, HandoffBehavior.SnapshotAndReplace);
+   }
+  }
   internal void ApplyAdaptiveWidthStep(double dtSeconds) {
    if (displaySettings.Orientation != LyricsOrientation.Horizontal || resizing || dragging) return;
-   double targetWidth;
-   if (IsPureAdaptiveWidthActive) {
-    double desired = current.DesiredContentWidth;
-    if (next.Visibility == Visibility.Visible) desired = Math.Max(desired, next.DesiredContentWidth);
-    if (third.Visibility == Visibility.Visible) desired = Math.Max(desired, third.DesiredContentWidth);
-    targetWidth = LyricsLayoutMetrics.ComputeAdaptiveWidth(desired, userMaxWidth, LyricsLayoutMetrics.HorizontalPadding);
-   } else {
-    targetWidth = LyricsLayoutMetrics.ClampWidth(userMaxWidth);
+   if (!IsPureAdaptiveWidthActive) {
+    overlayChrome.SetAdaptiveFrameWidth(double.NaN, false, displaySettings.AnimationFps);
+    ResetResizeHandleMargins();
+    return;
    }
-   double currentWidth = double.IsNaN(Width) ? (ActualWidth > 0 ? ActualWidth : userMaxWidth) : Width;
-   double nextWidth = LyricsLayoutMetrics.StepAdaptiveWidth(currentWidth, targetWidth, dtSeconds);
-   if (Math.Abs(nextWidth - currentWidth) < 0.25) return;
-   double centerX = !double.IsNaN(Left) ? Left + currentWidth / 2.0 : double.NaN;
-   MinWidth = IsPureAdaptiveWidthActive ? Math.Min(LyricsLayoutMetrics.MinimumAdaptiveWidth, userMaxWidth) : LyricsLayoutMetrics.MinimumWidth;
-   Width = nextWidth;
-   if (!double.IsNaN(centerX)) {
-    Left = centerX - nextWidth / 2.0;
-   }
-   KeepWindowVisible();
+   double desired = current.DesiredContentWidth;
+   if (next.Visibility == Visibility.Visible) desired = Math.Max(desired, next.DesiredContentWidth);
+   if (third.Visibility == Visibility.Visible) desired = Math.Max(desired, third.DesiredContentWidth);
+   double windowW = ActualWidth > 0 ? ActualWidth : (double.IsNaN(Width) ? LyricsLayoutMetrics.ClampWidth(userMaxWidth) : Width);
+   double maxVisualW = Math.Min(windowW, LyricsLayoutMetrics.ClampWidth(userMaxWidth));
+   double targetWidth = Math.Min(maxVisualW, LyricsLayoutMetrics.ComputeAdaptiveWidth(desired, userMaxWidth, LyricsLayoutMetrics.HorizontalPadding));
+   overlayChrome.SetAdaptiveFrameWidth(targetWidth, !smokeMode, displaySettings.AnimationFps);
+   double inset = Math.Max(0, (windowW - targetWidth) / 2.0);
+   leftResizeHandle.Margin = new Thickness(inset, 0, 0, 0);
+   rightResizeHandle.Margin = new Thickness(0, 0, inset, 0);
+   topResizeHandle.Margin = new Thickness(inset + 8, 0, inset + 8, 0);
+   bottomResizeHandle.Margin = new Thickness(inset + 8, 0, inset + 8, 0);
   }
   internal void SetEnabled(bool enabled) {
    userEnabled = enabled;
@@ -614,7 +685,8 @@ namespace AMLyrics {
     overlayChrome.SetHovered(false);
     return;
    }
-   bool pointerInside = LyricsOverlayHover.IsPointerInside(this, overlayChrome.HoverToolbarSurface);
+   double activeW = IsPureAdaptiveWidthActive ? overlayChrome.ReadRenderedFrameWidth() : double.NaN;
+   bool pointerInside = LyricsOverlayHover.IsPointerInside(this, overlayChrome.HoverToolbarSurface, activeW);
    if (pointerInside) WakeFromAutoFade();
    overlayChrome.SetHovered(ShouldShowChrome(pointerInside, HasOverlayKeyboardFocus()));
   }
@@ -689,14 +761,21 @@ namespace AMLyrics {
 
    if (vertical) {
     Height = LyricsLayoutMetrics.ClampVerticalHeight(displaySettings.VerticalHeight);
+    overlayChrome.SetAdaptiveFrameWidth(double.NaN, false, displaySettings.AnimationFps);
+    ResetResizeHandleMargins();
    } else {
     MaxHeight = threeTrackActive ? LyricsLayoutMetrics.MaximumThreeTrackHeight : LyricsLayoutMetrics.MaximumHeight;
-    MinWidth = IsPureAdaptiveWidthActive ? Math.Min(LyricsLayoutMetrics.MinimumAdaptiveWidth, userMaxWidth) : LyricsLayoutMetrics.MinimumWidth;
+    MinWidth = LyricsLayoutMetrics.MinimumWidth;
     if (double.IsNaN(Width)) {
-     Width = LyricsLayoutMetrics.ClampWidth(userMaxWidth);
-    } else if (!IsPureAdaptiveWidthActive) {
+     userMaxWidth = LyricsLayoutMetrics.ClampWidth(userMaxWidth);
+     Width = userMaxWidth;
+    } else {
      userMaxWidth = LyricsLayoutMetrics.ClampWidth(Width);
      Width = userMaxWidth;
+    }
+    if (!IsPureAdaptiveWidthActive) {
+     overlayChrome.SetAdaptiveFrameWidth(double.NaN, false, displaySettings.AnimationFps);
+     ResetResizeHandleMargins();
     }
    }
   }
@@ -724,8 +803,8 @@ namespace AMLyrics {
    FontFamily family;
    try { family = new FontFamily(displaySettings.FontFamilyName); } catch (Exception) { family = new FontFamily("Segoe UI"); }
    FontWeight weight = FontWeights.Normal;
-   if (displaySettings.FontWeightName == "半粗") weight = FontWeights.SemiBold;
-   else if (displaySettings.FontWeightName == "粗体") weight = FontWeights.Bold;
+   if (displaySettings.FontWeightName == "细体") weight = FontWeights.Light;
+   else if (displaySettings.FontWeightName == "粗体" || displaySettings.FontWeightName == "半粗") weight = FontWeights.Bold;
    var secondaryBrush = new SolidColorBrush(Color.FromArgb(195, foreground is SolidColorBrush ? ((SolidColorBrush)foreground).Color.R : (byte)244, foreground is SolidColorBrush ? ((SolidColorBrush)foreground).Color.G : (byte)248, foreground is SolidColorBrush ? ((SolidColorBrush)foreground).Color.B : (byte)255));
    current.HighlightStartColor = highlightStart;
    current.HighlightEndColor = highlightEnd;
@@ -741,7 +820,7 @@ namespace AMLyrics {
    current.LyricsFontWeight = weight; next.LyricsFontWeight = weight; third.LyricsFontWeight = weight;
    overlayChrome.SetBackdropOpacity(displaySettings.BackgroundOpacity);
    if (!displaySettings.AutoFadeOnPauseEnabled) WakeFromAutoFade();
-   UpdateTimerInterval(lastTrackIsPlaying, current.HasActiveWordTiming);
+   UpdateTimerInterval(lastTrackIsPlaying, current.NeedsHighRefreshRender);
   }
   void KeepWindowVisible() {
    double effectiveW = ActualWidth > 0 ? ActualWidth : Width;
@@ -818,13 +897,14 @@ namespace AMLyrics {
    catch { return string.Empty; }
   }
   internal LyricsWindowPreferences ReadPreferencesForPersistence() {
-   double persistedWidth = displaySettings.Orientation == LyricsOrientation.Horizontal && !IsPureAdaptiveWidthActive && !double.IsNaN(Width)
+   double persistedWidth = displaySettings.Orientation == LyricsOrientation.Horizontal && !double.IsNaN(Width)
     ? LyricsLayoutMetrics.ClampWidth(Width)
     : LyricsLayoutMetrics.ClampWidth(userMaxWidth);
    return new LyricsWindowPreferences {
     Enabled = userEnabled, Locked = overlayChrome.IsLocked, Width = persistedWidth, Left = Left, Top = Top,
     SettingsWindowLeft = settingsPanel.SettingsWindowLeft, SettingsWindowTop = settingsPanel.SettingsWindowTop,
     ScreenDeviceName = CurrentScreenDeviceName(), Display = displaySettings.Clone(), TimingOffsets = timing.ReadOffsets(),
+    AutoTimingOffsets = timing.ReadAutoOffsets(),
     PreferredLrclibIds = (online != null && online.LrclibProvider != null) ? online.LrclibProvider.ReadPreferredIds() : new System.Collections.Generic.Dictionary<string,int>(),
     PreferredSources = online != null ? online.ReadPreferredSources() : new System.Collections.Generic.Dictionary<string,string>()
    };
@@ -835,6 +915,7 @@ namespace AMLyrics {
    preferredScreenDeviceName = copy.ScreenDeviceName ?? "";
    userEnabled = copy.Enabled;
    timing.LoadOffsets(copy.TimingOffsets);
+   timing.LoadAutoOffsets(copy.AutoTimingOffsets);
    if (online != null) {
     if (online.LrclibProvider != null) online.LrclibProvider.LoadPreferredIds(copy.PreferredLrclibIds);
     online.LoadPreferredSources(copy.PreferredSources);

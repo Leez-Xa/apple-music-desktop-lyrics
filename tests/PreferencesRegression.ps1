@@ -34,7 +34,7 @@ static class PreferencesProbe {
  const string TrackA = "qa.app|Track A|Artist|Album";
  const string TrackB = "qa.app|Track B|Artist|Album";
  const string Font = "Microsoft YaHei UI";
- const string Weight = "\u534A\u7C97";
+ const string Weight = "\u7C97\u4F53";
  const string Fill = "#C8112233";
  const string Stroke = "#456789";
 

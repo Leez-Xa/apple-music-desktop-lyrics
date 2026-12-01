@@ -23,6 +23,7 @@ namespace AMLyrics {
    if (PresentationSource.FromVisual(window) != null) Attach();
   }
   public bool IsClickThrough { get { return clickThrough; } }
+  public Func<int, int, bool> PassThroughScreenPoint { get; set; }
 
   public void SetClickThrough(bool value) {
    if (disposed) throw new ObjectDisposedException("LyricsHitTestBridge");
@@ -39,7 +40,22 @@ namespace AMLyrics {
   }
 
   IntPtr WindowProc(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam, ref bool handled) {
-   if (clickThrough && message == WmNcHitTest) { handled = true; return new IntPtr(HtTransparent); }
+   if (message == WmNcHitTest) {
+    if (clickThrough) {
+     handled = true;
+     return new IntPtr(HtTransparent);
+    }
+    Func<int, int, bool> predicate = PassThroughScreenPoint;
+    if (predicate != null) {
+     long packed = lParam.ToInt64();
+     int x = (short)(packed & 0xFFFF);
+     int y = (short)((packed >> 16) & 0xFFFF);
+     if (predicate(x, y)) {
+      handled = true;
+      return new IntPtr(HtTransparent);
+     }
+    }
+   }
    return IntPtr.Zero;
   }
 

@@ -538,6 +538,8 @@ namespace AMLyrics {
   bool hovered;
   bool resizing;
   bool settingsOpen;
+  double adaptiveVisualWidth = double.NaN;
+  double adaptiveTargetWidth = double.NaN;
 
   public LyricsOverlayChrome() {
    Background = Brushes.Transparent;
@@ -642,6 +644,56 @@ namespace AMLyrics {
   public Button CloseButton { get { return closeButton; } }
   public Button UnlockButton { get { return unlockButton; } }
   internal FrameworkElement HoverToolbarSurface { get { return toolbarSurface; } }
+  internal double CurrentAdaptiveVisualWidth { get { return adaptiveVisualWidth; } }
+
+  internal double ReadRenderedFrameWidth() {
+   if (!double.IsNaN(adaptiveVisualWidth)) {
+    if (frame.ActualWidth > 0) return frame.ActualWidth;
+    return adaptiveVisualWidth;
+   }
+   return ActualWidth;
+  }
+
+  internal void SetAdaptiveFrameWidth(double targetWidth, bool animate, int desiredFps = 120) {
+   if (double.IsNaN(targetWidth) || double.IsInfinity(targetWidth) || targetWidth <= 0) {
+    frame.BeginAnimation(FrameworkElement.WidthProperty, null);
+    frame.HorizontalAlignment = HorizontalAlignment.Stretch;
+    frame.Width = double.NaN;
+    adaptiveVisualWidth = double.NaN;
+    adaptiveTargetWidth = double.NaN;
+    return;
+   }
+
+   if (!double.IsNaN(adaptiveTargetWidth) &&
+       Math.Abs(targetWidth - adaptiveTargetWidth) < 0.5 &&
+       frame.HorizontalAlignment == HorizontalAlignment.Center) {
+    return;
+   }
+
+   double fromW;
+   if (frame.ActualWidth > 0) {
+    fromW = frame.ActualWidth;
+   } else if (!double.IsNaN(adaptiveVisualWidth)) {
+    fromW = adaptiveVisualWidth;
+   } else {
+    fromW = ActualWidth > 0 ? ActualWidth : targetWidth;
+   }
+
+   frame.HorizontalAlignment = HorizontalAlignment.Center;
+   adaptiveTargetWidth = targetWidth;
+   adaptiveVisualWidth = targetWidth;
+
+   if (animate && SystemParameters.ClientAreaAnimation && IsVisible && Math.Abs(targetWidth - fromW) >= 0.5) {
+    var anim = new DoubleAnimation(fromW, targetWidth, TimeSpan.FromMilliseconds(260)) {
+     EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+    };
+    Timeline.SetDesiredFrameRate(anim, desiredFps <= 60 ? 60 : 120);
+    frame.BeginAnimation(FrameworkElement.WidthProperty, anim, HandoffBehavior.SnapshotAndReplace);
+   } else {
+    frame.BeginAnimation(FrameworkElement.WidthProperty, null);
+    frame.Width = targetWidth;
+   }
+  }
 
   CustomPopupPlacement[] PlaceToolbar(Size popupSize, Size targetSize, Point offset) {
    if (orientation == LyricsOrientation.Vertical) {

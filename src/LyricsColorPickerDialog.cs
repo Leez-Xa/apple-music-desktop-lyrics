@@ -283,7 +283,7 @@ namespace AMLyrics {
    AllowsTransparency = true;
    ResizeMode = ResizeMode.NoResize;
    ShowInTaskbar = false;
-   Topmost = true;
+   Topmost = false;
    SizeToContent = SizeToContent.WidthAndHeight;
    WindowStartupLocation = WindowStartupLocation.CenterScreen;
    Background = Brushes.Transparent;

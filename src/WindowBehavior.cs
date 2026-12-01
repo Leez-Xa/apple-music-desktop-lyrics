@@ -18,7 +18,14 @@ namespace AMLyrics {
    var dialog = new OpenFileDialog { Title = "为当前歌曲选择歌词（UTF-8 LRC / YRC / QRC / KRC / TTML / TXT）", Filter = "歌词文件 (*.lrc;*.yrc;*.qrc;*.krc;*.ttml;*.txt)|*.lrc;*.yrc;*.qrc;*.krc;*.ttml;*.txt|所有文件 (*.*)|*.*", CheckFileExists = true, Multiselect = false };
    importing = true;
    try {
-    if (dialog.ShowDialog(this) != true) return;
+    bool? dialogResult;
+    settingsPanel.SuppressDeactivateDismiss = true;
+    try {
+     dialogResult = dialog.ShowDialog(this);
+    } finally {
+     settingsPanel.SuppressDeactivateDismiss = false;
+    }
+    if (dialogResult != true) return;
     var document = await LocalLyricsProvider.ReadFileAsync(dialog.FileName, CancellationToken.None);
     if (closing) return;
     var latest = media.Read();
@@ -40,6 +47,7 @@ namespace AMLyrics {
    string pid = currentProviderId ?? "";
    if (reset) timing.Reset(sample.Track.Key, pid); else timing.Adjust(sample.Track.Key, pid, delta);
    autoCalibrator.Reset(sample.Track.Key, pid);
+   sweepSmoother.Reset();
    SavePreferences();
    Refresh();
   }
@@ -105,7 +113,7 @@ namespace AMLyrics {
    }
   }
   void OnCompositionRendering(object sender, EventArgs e) {
-   if (closing || !IsVisible || !lastTrackIsPlaying || !current.HasActiveWordTiming) {
+   if (closing || !IsVisible || !lastTrackIsPlaying || !current.NeedsHighRefreshRender) {
     SetHighRefreshRendering(false);
     return;
    }
@@ -117,7 +125,8 @@ namespace AMLyrics {
 
    if (media is TestMediaSource) return;
    double rawClock = playbackClock.ReadCurrentPosition();
-   double position = LyricTiming.PositionFromClock(rawClock, currentActiveOffset);
+   double targetPos = LyricTiming.PositionFromClock(rawClock, currentActiveOffset);
+   double position = sweepSmoother.Advance(targetPos, currentPlaybackRate, true, playbackClock.WasRecentlySeeked(1.5));
    if (currentActiveDoc != null && currentActiveDoc.IsSynchronized && currentActiveDoc.Lines != null && currentActiveDoc.Lines.Count > 0) {
     int nextIndex = PlaybackMath.FindLine(currentActiveDoc.Lines, position);
     if (nextIndex != displayedLineIndex) {
@@ -126,9 +135,6 @@ namespace AMLyrics {
     }
    }
    current.SetPlaybackTime(position);
-   if (IsPureAdaptiveWidthActive) {
-    ApplyAdaptiveWidthStep(elapsedSeconds);
-   }
   }
   internal void UpdateTimerInterval(bool isPlaying, bool hasWordTiming) {
    lastTrackIsPlaying = isPlaying;
@@ -142,6 +148,8 @@ namespace AMLyrics {
   void Empty(string heading, string detail, string state) {
    displayedLineIndex = -1;
    currentActiveDoc = null;
+   current.ClearLineTimeWindow();
+   ResetLineSwitchAnimation();
    current.BackgroundVocals = "";
    current.HorizontalAnchor = LyricsHorizontalAnchor.Center;
    next.HorizontalAnchor = LyricsHorizontalAnchor.Center;
@@ -205,6 +213,11 @@ namespace AMLyrics {
    currentTimingLabel = "默认";
    if (!fresh || sample.Status != "Connected" || sample.Track == null) {
     if (selectedKey.Length > 0) { selectedKey = ""; lyrics.Clear(); playbackClock.Reset(); autoCalibrator.Reset("", ""); currentProviderId = ""; if (nativeLyrics != null) nativeLyrics.OnTrackChanged(""); }
+    sweepSmoother.Reset();
+    ResetLineSwitchAnimation();
+    lastAnimatedTrackKey = "";
+    lastAnimatedLineText = "";
+    if (nativeLyrics != null) nativeLyrics.SetLowIntensityPolling(false);
     SetNativeCacheWatching(false);
     overlayChrome.SetPlaybackControlState(false, false, false, false, false);
     if (!(smokeMode && media is TestMediaSource)) UpdateAutoFadeState(DateTime.UtcNow, false, false);
@@ -216,17 +229,23 @@ namespace AMLyrics {
     return;
    }
    var track = sample.Track;
+   currentPlaybackRate = track.PlaybackRate > 0 ? track.PlaybackRate : 1.0;
    bool showSmtcControls = !(media is TestMediaSource) || sample.CanPrevious || sample.CanPlayPause || sample.CanNext;
    overlayChrome.SetPlaybackControlState(showSmtcControls, track.IsPlaying, sample.CanPrevious, sample.CanPlayPause, sample.CanNext);
    SetNativeCacheWatching(IsVisible && track.IsPlaying);
    if (!(smokeMode && media is TestMediaSource)) {
-    bool pointerInside = LyricsOverlayHover.IsPointerInside(this, overlayChrome.HoverToolbarSurface);
+    double activeW = IsPureAdaptiveWidthActive ? overlayChrome.ReadRenderedFrameWidth() : double.NaN;
+    bool pointerInside = LyricsOverlayHover.IsPointerInside(this, overlayChrome.HoverToolbarSurface, activeW);
     UpdateAutoFadeState(DateTime.UtcNow, !track.IsPlaying, pointerInside);
    }
    currentTrackHeading = track.Title + (string.IsNullOrWhiteSpace(track.Artist) ? "" : "  /  " + track.Artist);
    if (selectedKey != track.Key || (selectedDuration <= 0 && track.DurationSeconds > 0)) {
     selectedKey = track.Key; selectedDuration = track.DurationSeconds; notice = ""; versionNotice = "";
     attempts = 1; retryAt = DateTime.UtcNow.AddSeconds(30);
+    sweepSmoother.Reset();
+    ResetLineSwitchAnimation();
+    lastAnimatedTrackKey = "";
+    lastAnimatedLineText = "";
     if (nativeLyrics != null) nativeLyrics.OnTrackChanged(track.Key);
     pendingSelection = lyrics.SelectAsync(track);
    }
@@ -276,6 +295,7 @@ namespace AMLyrics {
      var resolvedLive = LyricsTrackResolver.ResolveLines(liveLines, nativeSnap.ActiveIndex, displaySettings.ShowTranslation, displaySettings.ShowRomanization, displaySettings.LineCountMode, displaySettings.BackgroundVocalsEnabled, false);
      ApplyTrackLayoutMode(resolvedLive.ShowSecondary, resolvedLive.ShowTertiary);
      displayedLineIndex = nativeSnap.ActiveIndex;
+     current.ClearLineTimeWindow();
      current.BackgroundVocals = resolvedLive.BackgroundVocals;
      current.HorizontalAnchor = LyricsHorizontalAnchor.Center;
      next.HorizontalAnchor = LyricsHorizontalAnchor.Center;
@@ -299,6 +319,8 @@ namespace AMLyrics {
    }
    currentSourceText = doc.Source;
    if (!doc.IsSynchronized) {
+    sweepSmoother.Reset();
+    current.ClearLineTimeWindow();
     displayedLineIndex = -1;
     ApplyTrackLayoutMode(false);
     string firstOrig, firstRom, firstTrans;
@@ -319,6 +341,8 @@ namespace AMLyrics {
     return;
    }
    if (!sample.TimelineReliable) {
+    sweepSmoother.Reset();
+    current.ClearLineTimeWindow();
     ApplyTrackLayoutMode(false); third.SetLyricLine("", null);
     current.SetLyricLine("时间轴不可用", null); next.SetLyricLine("已加载同步歌词，等待可靠播放位置", null);
     UpdateTimerInterval(false, false);
@@ -336,6 +360,8 @@ namespace AMLyrics {
    if (nativeLyrics != null && !hasLocalOverride && track.IsPlaying && currentNativeSnap != null && nativeLyrics.IsFreshForCurrentTrack(currentNativeSnap)) {
     double snapAge = Math.Max(0.0, Math.Min(1.5, (utcNow - currentNativeSnap.CapturedAtUtc).TotalSeconds));
     double rawClockAtSnap = Math.Max(0.0, rawClockPosition - snapAge);
+    double rememberedAuto;
+    bool hasRememberedAuto = timing.TryReadAutoOffset(track.Key, providerId, out rememberedAuto);
     var suggestion = autoCalibrator.Observe(
      track.Key,
      providerId,
@@ -343,15 +369,29 @@ namespace AMLyrics {
      currentNativeSnap,
      rawClockAtSnap,
      playbackClock.WasRecentlySeeked(1.5),
-     timing.HasExplicitOffset(track.Key, providerId));
+     timing.HasExplicitOffset(track.Key, providerId),
+     hasRememberedAuto,
+     rememberedAuto);
     if (suggestion != null) {
-     timing.SetAbsolute(track.Key, providerId, suggestion.SuggestedAbsoluteOffset);
+     timing.SetAutoOffset(track.Key, providerId, suggestion.SuggestedAbsoluteOffset);
+     SavePreferences();
     }
+   }
+   if (nativeLyrics != null) {
+    bool lowIntensityNative = !wantsNativeFallback &&
+     (timing.HasExplicitOffset(track.Key, providerId) || timing.HasAutoOffset(track.Key, providerId) || providerId == "apple_cache" || providerId == "amll" || providerId == "local") &&
+     !((displaySettings.ShowTranslation || displaySettings.ShowRomanization) && !docHasRequestedExtra);
+    nativeLyrics.SetLowIntensityPolling(lowIntensityNative);
    }
    double offset = timing.Read(track.Key, providerId);
    currentActiveOffset = offset;
    currentActiveDoc = doc;
-   double position = LyricTiming.PositionFromClock(rawClockPosition, offset);
+   double targetPos = LyricTiming.PositionFromClock(rawClockPosition, offset);
+   bool snapNow = (media is TestMediaSource) || !track.IsPlaying || playbackClock.WasRecentlySeeked(1.5);
+   double position = sweepSmoother.Advance(targetPos, currentPlaybackRate, track.IsPlaying, snapNow);
+   int prevDisplayedLineIndex = displayedLineIndex;
+   string prevTrackForAnim = lastAnimatedTrackKey;
+   string prevTextForAnim = lastAnimatedLineText;
    int index = PlaybackMath.FindLine(doc.Lines, position);
    displayedLineIndex = index;
    var resolved = LyricsTrackResolver.Resolve(doc, index, displaySettings.ShowTranslation, displaySettings.ShowRomanization, displaySettings.LineCountMode, displaySettings.BackgroundVocalsEnabled);
@@ -364,17 +404,47 @@ namespace AMLyrics {
    third.HorizontalAnchor = anchor;
    current.BackgroundVocals = resolved.BackgroundVocals;
    current.SetLyricLine(resolved.Primary, lineHasWords ? activeLine.Words : null);
-   if (lineHasWords) {
+   if (activeLine != null && !lineHasWords) {
+    double lineStart = activeLine.TimestampSeconds;
+    double nextLineStart = (index + 1 < doc.Lines.Count && doc.Lines[index + 1] != null)
+     ? doc.Lines[index + 1].TimestampSeconds
+     : double.NaN;
+    double lineEnd;
+    if (!double.IsNaN(activeLine.EndSeconds) && !double.IsInfinity(activeLine.EndSeconds) && activeLine.EndSeconds > lineStart) {
+     lineEnd = (!double.IsNaN(nextLineStart) && !double.IsInfinity(nextLineStart) && nextLineStart > lineStart)
+      ? Math.Min(activeLine.EndSeconds, nextLineStart)
+      : activeLine.EndSeconds;
+    } else if (!double.IsNaN(nextLineStart) && !double.IsInfinity(nextLineStart) && nextLineStart > lineStart) {
+     lineEnd = nextLineStart;
+    } else {
+     lineEnd = track.DurationSeconds > lineStart
+      ? track.DurationSeconds
+      : (lineStart + KaraokeSweepMath.MaxTimedMarqueeDurationSeconds);
+    }
+    current.SetLineTimeWindow(lineStart, lineEnd);
     current.SetPlaybackTime(position);
+   } else {
+    current.ClearLineTimeWindow();
+    if (lineHasWords) {
+     current.SetPlaybackTime(position);
+    }
    }
    next.SetLyricLine(resolved.Secondary, null);
    third.SetLyricLine(resolved.Tertiary, null);
-   if (!(smokeMode && media is TestMediaSource)) {
-    double dt = (utcNow - lastAdaptiveWidthStepUtc).TotalSeconds;
-    lastAdaptiveWidthStepUtc = utcNow;
-    ApplyAdaptiveWidthStep(dt);
+   string currentPrimaryText = resolved.Primary ?? "";
+   if (!track.IsPlaying) {
+    ResetLineSwitchAnimation();
+   } else if (string.Equals(prevTrackForAnim, track.Key, StringComparison.Ordinal) &&
+    index >= 0 && index != prevDisplayedLineIndex &&
+    !string.Equals(prevTextForAnim, currentPrimaryText, StringComparison.Ordinal)) {
+    TriggerLineSwitchAnimation();
    }
-   UpdateTimerInterval(track.IsPlaying, lineHasWords);
+   lastAnimatedTrackKey = track.Key;
+   lastAnimatedLineText = currentPrimaryText;
+   if (!(smokeMode && media is TestMediaSource)) {
+    ApplyAdaptiveWidthStep(0);
+   }
+   UpdateTimerInterval(track.IsPlaying, current.NeedsHighRefreshRender);
    currentStatusText = track.IsPlaying ? "同步中" : "已暂停";
    double adjustment = Math.Round(offset - LyricTiming.GetDefaultLeadSeconds(providerId), 2);
    if (Math.Abs(adjustment) > 0.001) {
@@ -611,6 +681,28 @@ namespace AMLyrics {
    UpdateLayout();
    check(!settingsPanel.IsOpen && !overlayChrome.Frame.IsVisible && !overlayChrome.Toolbar.IsVisible,
     "Window: clicking settings button again closes settings and hides chrome when pointer is away");
+   overlayChrome.SetHovered(true); UpdateLayout();
+   overlayChrome.SettingsButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+   UpdateLayout();
+   overlayChrome.SetHovered(false); UpdateLayout();
+   bool frameWhileSettingsOpen = settingsPanel.IsOpen && overlayChrome.Frame.IsVisible && overlayChrome.Toolbar.IsVisible;
+   settingsPanel.AutoCloseOnDeactivate = true;
+   try {
+    settingsPanel.SuppressDeactivateDismiss = true;
+    settingsPanel.SimulateDeactivatedForTest();
+    UpdateLayout();
+    bool stayedOpenWhenSuppressed = settingsPanel.IsOpen && overlayChrome.Frame.IsVisible;
+    settingsPanel.SuppressDeactivateDismiss = false;
+    settingsPanel.SimulateDeactivatedForTest();
+    UpdateLayout();
+    check(frameWhileSettingsOpen && stayedOpenWhenSuppressed &&
+     !settingsPanel.IsOpen && !overlayChrome.Frame.IsVisible && !overlayChrome.Toolbar.IsVisible &&
+     settingsPanel.WasJustDismissedByDeactivate(),
+     "Window: non-topmost settings window respects SuppressDeactivateDismiss and auto-closes on deactivate while hiding overlay chrome");
+   } finally {
+    settingsPanel.SuppressDeactivateDismiss = false;
+    settingsPanel.AutoCloseOnDeactivate = false;
+   }
    SetLocked(true); overlayChrome.SetHovered(ShouldShowChrome(true, false)); UpdateLayout();
    check(overlayChrome.IsLocked && overlayChrome.Frame.Visibility == Visibility.Collapsed &&
     overlayChrome.Toolbar.Visibility == Visibility.Collapsed && overlayChrome.UnlockButton.Visibility == Visibility.Visible &&
@@ -639,13 +731,64 @@ namespace AMLyrics {
    CheckLyricLayout(folder, "max-narrow", check);
    check(next.Presentation.FontSize < current.Presentation.FontSize, "Window: current and next line retain their font size hierarchy");
    double lyricHeightBeforeSettings = ActualHeight;
-   OpenSettings(); UpdateLayout(); SavePreview(Path.Combine(folder, "lyrics-settings-preview.png"), settingsPanel.PopupSurface);
-   settingsPanel.SelectPage(3); UpdateLayout(); SavePreview(Path.Combine(folder, "lyrics-settings-lyrics-preview.png"), settingsPanel.PopupSurface);
-   settingsPanel.SelectPage(4); UpdateLayout(); SavePreview(Path.Combine(folder, "lyrics-settings-sync-preview.png"), settingsPanel.PopupSurface);
-   settingsPanel.SelectPage(0); UpdateLayout();
-   check(settingsPanel.IsOpen && settingsPanel.PopupSurface.ActualWidth > 0 && settingsPanel.CanImport &&
-    settingsPanel.SwitchVersionButton != null && settingsPanel.EarlierLargeButton != null && settingsPanel.LaterLargeButton != null &&
-    Math.Abs(ActualHeight - lyricHeightBeforeSettings) < 0.1, "Window: independent Bevel settings window opens cleanly without changing lyric height");
+   OpenSettings();
+   settingsPanel.SettingsWindow.UpdateLayout();
+   UpdateLayout();
+   Dispatcher.Invoke(new Action(() => { }), System.Windows.Threading.DispatcherPriority.ContextIdle);
+   string[] pagePreviewNames = new[] {
+    "lyrics-settings-preview.png",
+    "lyrics-settings-theme-preview.png",
+    "lyrics-settings-motion-preview.png",
+    "lyrics-settings-lyrics-preview.png",
+    "lyrics-settings-sync-preview.png"
+   };
+   double minPageH = double.MaxValue;
+   double maxPageH = 0;
+   bool allPageWidthsBounded = true;
+   double anchoredSettingsTop = settingsPanel.SettingsWindow.Top;
+   bool allPagesTopAnchored = true;
+   for (int pageIdx = 0; pageIdx < pagePreviewNames.Length; pageIdx++) {
+    settingsPanel.SelectPage(pageIdx);
+    settingsPanel.SettingsWindow.UpdateLayout();
+    UpdateLayout();
+    Dispatcher.Invoke(new Action(() => { }), System.Windows.Threading.DispatcherPriority.ContextIdle);
+    SavePreview(Path.Combine(folder, pagePreviewNames[pageIdx]), settingsPanel.PopupSurface);
+    double pageW = settingsPanel.PopupSurface.ActualWidth;
+    double pageH = settingsPanel.PopupSurface.ActualHeight;
+    if (pageW <= 0 || pageW > 621) allPageWidthsBounded = false;
+    if (pageH < minPageH) minPageH = pageH;
+    if (pageH > maxPageH) maxPageH = pageH;
+    if (Math.Abs(settingsPanel.SettingsWindow.Top - anchoredSettingsTop) > 1.0) allPagesTopAnchored = false;
+   }
+   settingsPanel.SelectPage(0);
+   settingsPanel.SettingsWindow.UpdateLayout();
+   UpdateLayout();
+   check(allPageWidthsBounded && minPageH > 0 && (maxPageH - minPageH) >= 40 && maxPageH < 480 && allPagesTopAnchored,
+    string.Format("Window: 5 settings pages adapt height to content (minH={0:0.0}, maxH={1:0.0}, diff={2:0.0}) within 620 DIP width and stay top-anchored",
+     minPageH, maxPageH, maxPageH - minPageH));
+   check(settingsPanel.IsOpen && settingsPanel.PopupSurface.ActualWidth > 0 && settingsPanel.PopupSurface.ActualWidth <= 621 &&
+    settingsPanel.SettingsWindow != null && !settingsPanel.SettingsWindow.Topmost && settingsPanel.SettingsWindow.Owner == null &&
+    settingsPanel.CanImport && settingsPanel.SwitchVersionButton != null && settingsPanel.EarlierLargeButton != null && settingsPanel.LaterLargeButton != null &&
+    Math.Abs(ActualHeight - lyricHeightBeforeSettings) < 0.1,
+    "Window: independent non-topmost Bevel settings window (<=620 DIP) opens cleanly without Owner or changing lyric height");
+   settingsPanel.FontWeightLightButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+   UpdateLayout();
+   bool lightWeightOk = displaySettings.FontWeightName == "细体" && current.LyricsFontWeight == FontWeights.Light;
+   settingsPanel.FontWeightBoldButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+   UpdateLayout();
+   bool boldWeightOk = displaySettings.FontWeightName == "粗体" && current.LyricsFontWeight == FontWeights.Bold;
+   settingsPanel.FontWeightNormalButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+   UpdateLayout();
+   bool normalWeightOk = displaySettings.FontWeightName == "常规" && current.LyricsFontWeight == FontWeights.Normal;
+   displaySettings.FontWeightName = "半粗";
+   ApplyDisplaySettings();
+   UpdateLayout();
+   bool legacySemiBoldNormalized = displaySettings.FontWeightName == "粗体" && current.LyricsFontWeight == FontWeights.Bold;
+   displaySettings.FontWeightName = "常规";
+   ApplyDisplaySettings();
+   UpdateLayout();
+   check(lightWeightOk && boldWeightOk && normalWeightOk && legacySemiBoldNormalized,
+    "Window: 3-tier font weight capsule (Light/Normal/Bold) applies cleanly and normalizes legacy SemiBold to Bold");
    CloseSettings();
    Rect settingsWorkArea = SystemParameters.WorkArea;
    Top = settingsWorkArea.Top + 80; KeepWindowVisible(); UpdateLayout();
@@ -1019,7 +1162,7 @@ namespace AMLyrics {
    double surfaceH = settingsPanel.PopupSurface.ActualHeight;
    double surfaceW = settingsPanel.PopupSurface.ActualWidth;
    bool noScrollViewer = !HasNonTextBoxScrollViewer(settingsPanel.PopupSurface);
-   check(noScrollViewer && surfaceW >= 600 && surfaceH >= 480,
+   check(noScrollViewer && surfaceW >= 600 && surfaceW <= 621 && surfaceH >= 320 && surfaceH < 480,
     string.Format("Window: independent Bevel settings window renders without ScrollViewer (noSV={0}, w={1:0}, h={2:0})", noScrollViewer, surfaceW, surfaceH));
 
    // Stroke checkbox + stroke color integrated enable/disable
@@ -1129,6 +1272,160 @@ namespace AMLyrics {
 
    // Stage 3: taskbar hidden while keeping tray icon
    check(!ShowInTaskbar, "Window: overlay hides taskbar button while keeping system tray entry");
+
+   // Pure Mode stationary window + centered GPU backdrop frame adaptation + zero drift
+   Rect wa = SystemParameters.WorkArea;
+   displaySettings.Orientation = LyricsOrientation.Horizontal;
+   displaySettings.LineCountMode = LyricsLineCountMode.Double;
+   displaySettings.AdaptiveWidthEnabled = true;
+   displaySettings.BackgroundOpacity = 0.0;
+   displaySettings.ShowTranslation = false;
+   displaySettings.ShowRomanization = false;
+   displaySettings.FontSize = 30;
+   userMaxWidth = 760;
+   Width = 760;
+   Left = Math.Round(wa.Left + (wa.Width - 760) / 2.0);
+   Top = wa.Top + 120;
+   ApplyDisplaySettings();
+   UpdateLayout();
+   double left0 = Left;
+   double width0 = Width;
+   current.SetLyricLine("短句", null);
+   next.SetLyricLine("星", null);
+   UpdateLayout();
+   ApplyAdaptiveWidthStep(0.08);
+   UpdateLayout();
+   double shortW = overlayChrome.CurrentAdaptiveVisualWidth;
+   double leftAfterShort = Left;
+   double widthAfterShort = Width;
+   var persistedWhileShort = ReadPreferencesForPersistence();
+   current.SetLyricLine("这是一句非常长的歌词用于验证纯净模式居中黑框平滑展开且窗口绝对静止", null);
+   next.SetLyricLine("下一句同样保持较长内容测试视觉黑框展开与绝对居中", null);
+   UpdateLayout();
+   ApplyAdaptiveWidthStep(0.08);
+   UpdateLayout();
+   double longW = overlayChrome.CurrentAdaptiveVisualWidth;
+   double leftAfterLong = Left;
+   double widthAfterLong = Width;
+   check(IsPureAdaptiveWidthActive &&
+    Math.Abs(leftAfterShort - left0) < 0.001 && Math.Abs(widthAfterShort - width0) < 0.001 &&
+    Math.Abs(leftAfterLong - left0) < 0.001 && Math.Abs(widthAfterLong - width0) < 0.001 &&
+    Math.Abs(persistedWhileShort.Left - left0) < 0.001 && Math.Abs(persistedWhileShort.Width - width0) < 0.001 &&
+    !double.IsNaN(shortW) && !double.IsNaN(longW) && shortW < 500 && longW > shortW + 100,
+    string.Format("Window: Pure Mode keeps top-level window stationary (0.00 DIP drift) while centered backdrop adapts (shortW={0:0.0}, longW={1:0.0})",
+     shortW, longW));
+
+   // 2-track to 3-track + BackgroundVocals height growth keeps hover toolbar outside bottom edge
+   CloseSettings();
+   displaySettings.AdaptiveWidthEnabled = false;
+   displaySettings.BackgroundOpacity = 0.0;
+   displaySettings.ShowTranslation = false;
+   displaySettings.ShowRomanization = false;
+   displaySettings.BackgroundVocalsEnabled = false;
+   userMaxWidth = LyricsLayoutMetrics.DefaultWidth;
+   Width = LyricsLayoutMetrics.DefaultWidth;
+   Left = Math.Round(wa.Left + (wa.Width - Width) / 2.0);
+   Top = wa.Top + 120;
+   ApplyDisplaySettings();
+   ApplyTrackLayoutMode(true, false);
+   current.BackgroundVocals = "";
+   current.SetLyricLine("夢灯籠", null);
+   next.SetLyricLine("この声が届く", null);
+   third.SetLyricLine("", null);
+   UpdateLayout();
+   overlayChrome.SetHovered(true);
+   Dispatcher.Invoke(new Action(() => { }), System.Windows.Threading.DispatcherPriority.ContextIdle);
+   UpdateLayout();
+   double twoTrackBottom = contentRoot.PointToScreen(new Point(0, contentRoot.ActualHeight)).Y;
+   double twoTrackToolbarTop = overlayChrome.HoverToolbarSurface.PointToScreen(new Point()).Y;
+   displaySettings.ShowTranslation = true;
+   displaySettings.ShowRomanization = true;
+   displaySettings.BackgroundVocalsEnabled = true;
+   ApplyDisplaySettings();
+   ApplyTrackLayoutMode(true, true);
+   current.BackgroundVocals = "(背景和声测试 Background Vocals)";
+   current.SetLyricLine("夢灯籠", null);
+   next.SetLyricLine("yumetourou", null);
+   third.SetLyricLine("梦灯笼", null);
+   UpdateLayout();
+   Dispatcher.Invoke(new Action(() => { }), System.Windows.Threading.DispatcherPriority.ContextIdle);
+   UpdateLayout();
+   double threeTrackBottom = contentRoot.PointToScreen(new Point(0, contentRoot.ActualHeight)).Y;
+   double threeTrackToolbarTop = overlayChrome.HoverToolbarSurface.PointToScreen(new Point()).Y;
+   overlayChrome.SetHovered(false);
+   current.BackgroundVocals = "";
+   displaySettings.ShowTranslation = false;
+   displaySettings.ShowRomanization = false;
+   ApplyDisplaySettings();
+   check(twoTrackToolbarTop >= twoTrackBottom - 2 && threeTrackBottom > twoTrackBottom + 15 &&
+    threeTrackToolbarTop >= threeTrackBottom - 2,
+    string.Format("Window: hover toolbar repositions below grown 3-track + BackgroundVocals overlay without overlapping lyrics (2T bottom={0:0.0}/tb={1:0.0}, 3T bottom={2:0.0}/tb={3:0.0})",
+     twoTrackBottom, twoTrackToolbarTop, threeTrackBottom, threeTrackToolbarTop));
+
+   // Vertical orientation auto-disables Pure Mode AdaptiveWidthSwitch and remembers previous horizontal choice on return
+   displaySettings.Orientation = LyricsOrientation.Horizontal;
+   displaySettings.AdaptiveWidthEnabled = true;
+   ApplyDisplaySettings();
+   settingsPanel.ApplyAppearance(displaySettings);
+   bool horizOnStart = settingsPanel.AdaptiveWidthSwitch.IsEnabled && settingsPanel.AdaptiveWidthSwitch.IsChecked == true;
+   settingsPanel.OrientationVerticalButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+   UpdateLayout();
+   bool vertFromOn = settingsPanel.AdaptiveWidthSwitch.IsChecked == false && !settingsPanel.AdaptiveWidthSwitch.IsEnabled;
+   settingsPanel.OrientationHorizontalButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+   UpdateLayout();
+   bool horizRestoredOn = settingsPanel.AdaptiveWidthSwitch.IsEnabled && settingsPanel.AdaptiveWidthSwitch.IsChecked == true;
+
+   settingsPanel.AdaptiveWidthSwitch.IsChecked = false;
+   UpdateLayout();
+   bool horizOffStart = settingsPanel.AdaptiveWidthSwitch.IsEnabled && settingsPanel.AdaptiveWidthSwitch.IsChecked == false;
+   settingsPanel.OrientationVerticalButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+   UpdateLayout();
+   bool vertFromOff = settingsPanel.AdaptiveWidthSwitch.IsChecked == false && !settingsPanel.AdaptiveWidthSwitch.IsEnabled;
+   settingsPanel.OrientationHorizontalButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+   UpdateLayout();
+   bool horizRestoredOff = settingsPanel.AdaptiveWidthSwitch.IsEnabled && settingsPanel.AdaptiveWidthSwitch.IsChecked == false;
+   check(horizOnStart && vertFromOn && horizRestoredOn && horizOffStart && vertFromOff && horizRestoredOff,
+    "Window: Vertical mode unchecks and disables AdaptiveWidthSwitch and switching back to Horizontal remembers the prior ON/OFF choice");
+
+   // Pure line-synced long lyric timed one-way scroll (head hold -> linear travel -> tail hold, no reverse, secondary stays quiet)
+   Width = LyricsLayoutMetrics.MinimumWidth;
+   userMaxWidth = Width;
+   displaySettings.Orientation = LyricsOrientation.Horizontal;
+   displaySettings.LineCountMode = LyricsLineCountMode.Double;
+   displaySettings.AdaptiveWidthEnabled = false;
+   displaySettings.AnimateLongLines = true;
+   displaySettings.ShowTranslation = false;
+   displaySettings.ShowRomanization = false;
+   displaySettings.FontSize = 36;
+   ApplyDisplaySettings();
+   ApplyTrackLayoutMode(true, false);
+   string longTimedPrimary = string.Concat(System.Linq.Enumerable.Repeat("纯逐行超长歌词按时长单程滚动测试", 3));
+   string longTimedSecondary = string.Concat(System.Linq.Enumerable.Repeat("副轨超长预览歌词安静停在句首不乱滚", 3));
+   current.SetLyricLine(longTimedPrimary, null);
+   current.SetLineTimeWindow(10.0, 15.0);
+   next.SetLyricLine(longTimedSecondary, null);
+   UpdateLayout();
+   double timedMaxShift = Math.Max(0.0, current.Presentation.Overflow + (displaySettings.StrokeEnabled ? 2.0 : 0.0));
+   current.SetPlaybackTime(10.2);
+   double timedHead = current.CurrentShiftX;
+   current.SetPlaybackTime(12.5);
+   double timedMid = current.CurrentShiftX;
+   current.SetPlaybackTime(14.6);
+   double timedTail = current.CurrentShiftX;
+   current.SetPlaybackTime(14.9);
+   double timedEnd = current.CurrentShiftX;
+   bool secondaryQuiet = Math.Abs(next.CurrentShiftX) < 0.001;
+   bool timedScrollOk = !SystemParameters.ClientAreaAnimation || (
+    current.HasTimedLineScroll && current.NeedsHighRefreshRender &&
+    timedMaxShift > 20.0 &&
+    Math.Abs(timedHead) < 0.001 &&
+    timedMid < -1.0 && timedMid > -timedMaxShift + 1.0 &&
+    Math.Abs(timedTail - (-timedMaxShift)) <= 1.0 &&
+    Math.Abs(timedEnd - timedTail) <= 0.001);
+   current.ClearLineTimeWindow();
+   check(timedScrollOk && secondaryQuiet,
+    string.Format("Window: timed line-synced long lyric scrolls one-way with head/tail hold and never reverses while secondary stays quiet (max={0:0.0}, head={1:0.0}, mid={2:0.0}, tail={3:0.0}, end={4:0.0}, next={5:0.0})",
+     timedMaxShift, timedHead, timedMid, timedTail, timedEnd, next.CurrentShiftX));
   }
  }
  public sealed class TestMediaSource : IMediaSource, IMediaSourceLifecycle {
