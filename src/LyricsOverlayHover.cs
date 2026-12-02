@@ -58,6 +58,15 @@ namespace AMLyrics {
    return GetWindowRect(toolbarSource.Handle, out bounds) && Contains(bounds, pointer);
   }
 
+  internal static bool IsPointerInsideElement(FrameworkElement element) {
+   if (element == null || !element.IsVisible) return false;
+   var source = PresentationSource.FromVisual(element) as HwndSource;
+   if (source == null || source.Handle == IntPtr.Zero) return false;
+   ScreenPoint pointer;
+   ScreenRect bounds;
+   return GetCursorPos(out pointer) && GetWindowRect(source.Handle, out bounds) && Contains(bounds, pointer);
+  }
+
   static bool Contains(ScreenRect bounds, ScreenPoint pointer) {
    return pointer.X >= bounds.Left && pointer.X < bounds.Right &&
           pointer.Y >= bounds.Top && pointer.Y < bounds.Bottom;

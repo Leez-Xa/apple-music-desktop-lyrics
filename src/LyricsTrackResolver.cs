@@ -59,13 +59,21 @@ namespace AMLyrics {
    return Resolve(doc, index, showTranslation, showRomanization, LyricsLineCountMode.Double, true);
   }
 
+  public static string FormatTrackDisplay(string title, string artist) {
+   string cleanTitle = (title ?? "").Trim();
+   string cleanArtist = (artist ?? "").Trim();
+   if (cleanTitle.Length > 0 && cleanArtist.Length > 0) return cleanTitle + " - " + cleanArtist;
+   return cleanTitle.Length > 0 ? cleanTitle : cleanArtist;
+  }
+
   public static ResolvedLyricTracks Resolve(
    LyricDocument doc,
    int index,
    bool showTranslation,
    bool showRomanization,
    LyricsLineCountMode lineCountMode,
-   bool backgroundVocalsEnabled = true) {
+   bool backgroundVocalsEnabled = true,
+   string preludeText = null) {
    return ResolveLines(
     doc == null ? null : doc.Lines,
     index,
@@ -73,11 +81,12 @@ namespace AMLyrics {
     showRomanization,
     lineCountMode,
     backgroundVocalsEnabled,
-    doc != null && doc.HasDuetAgents);
+    doc != null && doc.HasDuetAgents,
+    preludeText);
   }
 
   public static ResolvedLyricTracks ResolveLines(IList<LyricLine> lines, int index, bool showTranslation, bool showRomanization) {
-   return ResolveLines(lines, index, showTranslation, showRomanization, LyricsLineCountMode.Double, true, false);
+   return ResolveLines(lines, index, showTranslation, showRomanization, LyricsLineCountMode.Double, true, false, null);
   }
 
   public static ResolvedLyricTracks ResolveLines(
@@ -87,7 +96,8 @@ namespace AMLyrics {
    bool showRomanization,
    LyricsLineCountMode lineCountMode,
    bool backgroundVocalsEnabled = true,
-   bool hasDuetAgents = false) {
+   bool hasDuetAgents = false,
+   string preludeText = null) {
    var result = new ResolvedLyricTracks();
    bool singleMode = lineCountMode == LyricsLineCountMode.Single;
    result.ShowSecondary = !singleMode;
@@ -126,7 +136,7 @@ namespace AMLyrics {
    string rom = "";
    string trans = "";
    if (index < 0) {
-    orig = "前奏";
+    orig = string.IsNullOrWhiteSpace(preludeText) ? "前奏" : preludeText.Trim();
    } else if (index >= 0 && index < lines.Count) {
     LyricLine active = lines[index];
     ExtractParts(active, out orig, out rom, out trans);

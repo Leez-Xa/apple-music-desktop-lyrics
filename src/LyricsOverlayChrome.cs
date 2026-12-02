@@ -697,6 +697,7 @@ namespace AMLyrics {
 
   internal void SetManualResizeFrame(double offsetX, double visualWidth) {
    frame.BeginAnimation(FrameworkElement.WidthProperty, null);
+   frame.BeginAnimation(FrameworkElement.MarginProperty, null);
    adaptiveVisualWidth = double.NaN;
    adaptiveTargetWidth = double.NaN;
    frame.HorizontalAlignment = HorizontalAlignment.Left;
@@ -704,12 +705,49 @@ namespace AMLyrics {
    frame.Margin = new Thickness(Math.Max(0, offsetX) + 2, 0, 2, 2);
   }
 
+  internal void SetStripAdaptiveFrame(double targetLeftDip, double targetWidthDip, bool animate, int desiredFps = 120) {
+   double targetW = Math.Max(0, targetWidthDip - 4);
+   Thickness targetMargin = new Thickness(Math.Max(0, targetLeftDip) + 2, 0, 2, 2);
+   if (frame.HorizontalAlignment == HorizontalAlignment.Left &&
+       !double.IsNaN(adaptiveTargetWidth) &&
+       Math.Abs(targetWidthDip - adaptiveTargetWidth) < 0.5 &&
+       Math.Abs(frame.Margin.Left - targetMargin.Left) < 0.5) {
+    return;
+   }
+
+   double fromW = frame.ActualWidth > 0 ? frame.ActualWidth : (!double.IsNaN(frame.Width) ? frame.Width : targetW);
+   Thickness fromMargin = frame.Margin;
+   frame.HorizontalAlignment = HorizontalAlignment.Left;
+   adaptiveTargetWidth = targetWidthDip;
+   adaptiveVisualWidth = targetWidthDip;
+
+   if (animate && SystemParameters.ClientAreaAnimation && IsVisible &&
+       (Math.Abs(targetW - fromW) >= 0.5 || Math.Abs(targetMargin.Left - fromMargin.Left) >= 0.5)) {
+    var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+    var wAnim = new DoubleAnimation(fromW, targetW, TimeSpan.FromMilliseconds(260)) { EasingFunction = ease };
+    var mAnim = new ThicknessAnimation(fromMargin, targetMargin, TimeSpan.FromMilliseconds(260)) { EasingFunction = ease };
+    int fps = desiredFps <= 60 ? 60 : 120;
+    Timeline.SetDesiredFrameRate(wAnim, fps);
+    Timeline.SetDesiredFrameRate(mAnim, fps);
+    frame.BeginAnimation(FrameworkElement.WidthProperty, wAnim, HandoffBehavior.SnapshotAndReplace);
+    frame.BeginAnimation(FrameworkElement.MarginProperty, mAnim, HandoffBehavior.SnapshotAndReplace);
+   } else {
+    frame.BeginAnimation(FrameworkElement.WidthProperty, null);
+    frame.BeginAnimation(FrameworkElement.MarginProperty, null);
+    frame.Width = targetW;
+    frame.Margin = targetMargin;
+   }
+  }
+
   internal void ClearManualResizeFrame() {
    frame.BeginAnimation(FrameworkElement.WidthProperty, null);
+   frame.BeginAnimation(FrameworkElement.MarginProperty, null);
    frame.HorizontalAlignment = HorizontalAlignment.Stretch;
    frame.Width = double.NaN;
    frame.Margin = new Thickness(2, 0, 2, 2);
   }
+
+  internal double CustomToolbarCenterXDip { get; set; }
 
   CustomPopupPlacement[] PlaceToolbar(Size popupSize, Size targetSize, Point offset) {
    if (orientation == LyricsOrientation.Vertical) {
@@ -720,6 +758,11 @@ namespace AMLyrics {
     };
    }
    double left = (targetSize.Width - popupSize.Width) / 2;
+   if (!double.IsNaN(CustomToolbarCenterXDip) && CustomToolbarCenterXDip > 0) {
+    DpiScale dpi = VisualTreeHelper.GetDpi(this);
+    double sx = dpi.DpiScaleX > 0 ? dpi.DpiScaleX : 1.0;
+    left = CustomToolbarCenterXDip * sx - popupSize.Width / 2.0;
+   }
    return new[] {
     new CustomPopupPlacement(new Point(left, targetSize.Height), PopupPrimaryAxis.Horizontal),
     new CustomPopupPlacement(new Point(left, -popupSize.Height), PopupPrimaryAxis.Horizontal)

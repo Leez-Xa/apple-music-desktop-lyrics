@@ -650,9 +650,24 @@ namespace AMLyrics {
    return MeasureHorizontalMode(availableSize);
   }
 
+  bool freezeGeometryForResize;
+  double lastMeasuredHorizontalHeight;
+
+  public bool FreezeGeometryForResize {
+   get { return freezeGeometryForResize; }
+   set {
+    if (freezeGeometryForResize == value) return;
+    freezeGeometryForResize = value;
+    if (!value) RefreshLayout();
+   }
+  }
+
   Size MeasureHorizontalMode(Size availableSize) {
    double width = double.IsInfinity(availableSize.Width) ? 1 : Math.Max(1, availableSize.Width);
    lastMeasureWidth = width;
+   if (freezeGeometryForResize && glyphs != null && lastMeasuredHorizontalHeight > 0) {
+    return new Size(width, lastMeasuredHorizontalHeight);
+   }
    verticalContentHeight = 0;
    verticalRunCount = 0;
    var dpi = VisualTreeHelper.GetDpi(this);
@@ -716,6 +731,7 @@ namespace AMLyrics {
    double totalHeight = bgGlyphs != null && !bgGlyphs.IsEmpty()
     ? primaryTotalHeight + LyricsLayoutMetrics.CompactTrackGap + bgDrawingHeight
     : primaryTotalHeight;
+   lastMeasuredHorizontalHeight = totalHeight;
    return new Size(width, totalHeight);
   }
 

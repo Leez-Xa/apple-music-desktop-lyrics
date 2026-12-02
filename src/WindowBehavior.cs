@@ -157,8 +157,10 @@ namespace AMLyrics {
    next.HorizontalAnchor = LyricsHorizontalAnchor.Center;
    third.HorizontalAnchor = LyricsHorizontalAnchor.Center;
    current.SetLyricLine(heading, null); next.SetLyricLine(detail, null); third.SetLyricLine("", null);
-   ApplyTrackLayoutMode(true, false); UpdateTimerInterval(false, false);
+   bool showDetail = !string.IsNullOrEmpty(detail) && displaySettings.LineCountMode != LyricsLineCountMode.Single;
+   ApplyTrackLayoutMode(showDetail, false); UpdateTimerInterval(false, false);
    currentStatusText = state; currentSourceText = "自动歌词 · 多源优选"; currentLanguageStatus = string.Empty;
+   ApplyAdaptiveWidthStep(0);
   }
   void UpdateLanguageStatus(bool hasTrans, bool hasRom, NativeLyricsSnapshot snap) {
    if (hasTrans && hasRom) {
@@ -237,8 +239,7 @@ namespace AMLyrics {
    overlayChrome.SetPlaybackControlState(showSmtcControls, track.IsPlaying, sample.CanPrevious, sample.CanPlayPause, sample.CanNext);
    SetNativeCacheWatching(IsVisible && track.IsPlaying);
    if (!(smokeMode && media is TestMediaSource)) {
-    double activeW = IsPureAdaptiveWidthActive ? overlayChrome.ReadRenderedFrameWidth() : double.NaN;
-    bool pointerInside = LyricsOverlayHover.IsPointerInside(this, overlayChrome.HoverToolbarSurface, activeW);
+    bool pointerInside = IsPointerInsideActiveOverlay();
     UpdateAutoFadeState(DateTime.UtcNow, !track.IsPlaying, pointerInside);
    }
    currentTrackHeading = track.Title + (string.IsNullOrWhiteSpace(track.Artist) ? "" : "  /  " + track.Artist);
@@ -258,9 +259,11 @@ namespace AMLyrics {
     online.Invalidate(track);
     pendingSelection = lyrics.SelectAsync(track); state = lyrics.Read();
    }
+   string trackDisplay = LyricsTrackResolver.FormatTrackDisplay(track.Title, track.Artist);
    if (state.Loading) {
     if (nativeLyrics != null) nativeLyrics.SetNeedLiveFallback(false);
-    Empty("正在自动获取歌词", "正在匹配当前歌曲的同步歌词", "自动匹配中");
+    string loadingHeading = string.IsNullOrWhiteSpace(trackDisplay) ? "正在自动获取歌词" : trackDisplay;
+    Empty(loadingHeading, "", "自动匹配中");
     UpdateSettingsPanel(fresh, track);
     return;
    }
@@ -316,7 +319,8 @@ namespace AMLyrics {
     }
    }
    if (doc == null || doc.Lines.Count == 0) {
-    Empty("未找到匹配歌词", "已自动查询；可以重试，或使用本地备用歌词", "已连接 Apple Music");
+    string noLyricsHeading = string.IsNullOrWhiteSpace(trackDisplay) ? "未找到匹配歌词" : trackDisplay;
+    Empty(noLyricsHeading, "暂无匹配歌词", "已连接 Apple Music");
     if (nativeLyrics != null) UpdateLanguageStatus(false, false, nativeLyrics.ReadSnapshot());
     UpdateSettingsPanel(fresh, track);
     return;
@@ -398,7 +402,7 @@ namespace AMLyrics {
    string prevTextForAnim = lastAnimatedLineText;
    int index = PlaybackMath.FindLine(doc.Lines, position);
    displayedLineIndex = index;
-   var resolved = LyricsTrackResolver.Resolve(doc, index, displaySettings.ShowTranslation, displaySettings.ShowRomanization, displaySettings.LineCountMode, displaySettings.BackgroundVocalsEnabled);
+   var resolved = LyricsTrackResolver.Resolve(doc, index, displaySettings.ShowTranslation, displaySettings.ShowRomanization, displaySettings.LineCountMode, displaySettings.BackgroundVocalsEnabled, trackDisplay);
    ApplyTrackLayoutMode(resolved.ShowSecondary, resolved.ShowTertiary);
    LyricLine activeLine = (index >= 0 && index < doc.Lines.Count) ? doc.Lines[index] : null;
    bool lineHasWords = activeLine != null && activeLine.HasWordTiming;
@@ -642,7 +646,20 @@ namespace AMLyrics {
    fake.Sample = TestMediaSource.Connected("界面验证 · 中文与长歌词", 12);
    fake.Sample.Track.IsPlaying = false;
    Refresh(); await pendingSelection; Refresh();
-   check(current.Text == "未找到匹配歌词" && settingsPanel.CanImport, "Window: connected without lyrics");
+   check(current.Text == "界面验证 · 中文与长歌词 - 测试数据" && next.Text == "暂无匹配歌词" && settingsPanel.CanImport, "Window: connected without lyrics shows track title - artist with muted no-lyrics hint");
+   local.Assign(fake.Sample.Track.Key, LrcParser.Parse("[00:10.00]你愛我還是他\n[00:15.00]\n[00:20.00]是不是真的他有比我好", "界面测试 · 本地 LRC"));
+   fake.Sample = TestMediaSource.Connected("界面验证 · 中文与长歌词", 3);
+   fake.Sample.Track.IsPlaying = false;
+   await lyrics.SelectAsync(fake.Sample.Track); Refresh();
+   check(current.Text == "界面验证 · 中文与长歌词 - 测试数据" && next.Text == "你愛我還是他", "Window: prelude displays track title - artist and previews first lyric line");
+   fake.Sample = TestMediaSource.Connected("界面验证 · 中文与长歌词", 16);
+   fake.Sample.Track.IsPlaying = false;
+   Refresh();
+   check(current.Text == "间奏" && next.Text == "是不是真的他有比我好", "Window: mid-song interlude retains 间奏 label");
+   fake.Sample = TestMediaSource.Connected("界面验证 · 中文与长歌词", 12);
+   fake.Sample.Track.IsPlaying = false;
+   Refresh();
+   check(current.Text == "你愛我還是他" && next.Text == "", "Window: synchronized traditional Chinese lyric line before blank interlude");
    local.Assign(fake.Sample.Track.Key, LrcParser.Parse("[00:00.00]界面验证\n[00:10.00]你愛我還是他\n[00:20.00]是不是真的他有比我好", "界面测试 · 本地 LRC"));
    await lyrics.SelectAsync(fake.Sample.Track); Refresh();
    check(current.Text == "你愛我還是他" && next.Text == "是不是真的他有比我好", "Window: synchronized traditional Chinese lyric pair");
@@ -1435,7 +1452,7 @@ namespace AMLyrics {
    check(duetOnBefore && duetDisabledFromOn && duetRestoredOn && duetOffBefore && duetDisabledFromOff && duetRestoredOff,
     "Window: Duet track unchecks and disables AdaptiveWidthSwitch and remembers prior ON/OFF choice on return");
 
-   // GPU-smooth horizontal resize keeps top-level window stationary during drag and commits exact bounds on release
+   // Route B single-window strip mode keeps top-level window stationary during horizontal resize and persists exact visual bounds
    displaySettings.Orientation = LyricsOrientation.Horizontal;
    displaySettings.AdaptiveWidthEnabled = false;
    ApplyDisplaySettings();
@@ -1443,9 +1460,11 @@ namespace AMLyrics {
    userMaxWidth = 680;
    Left = 240;
    UpdateLayout();
+   EnterStripMode();
+   UpdateLayout();
+   double stripWinLeft0 = Left;
+   double stripWinWidth0 = Width;
    StartResizeSession(ResizeEdge.Left, new Point(0, 0));
-   double canvasLeftMid = Left;
-   double canvasWidthMid = Width;
    ApplyResizeDelta(40, 0);
    double leftDuringDrag1 = Left;
    double widthDuringDrag1 = Width;
@@ -1455,12 +1474,16 @@ namespace AMLyrics {
    double widthDuringDrag2 = Width;
    double frameW2 = overlayChrome.Frame.Width;
    FinishResize(true);
-   check(Math.Abs(leftDuringDrag1 - canvasLeftMid) < 0.001 && Math.Abs(widthDuringDrag1 - canvasWidthMid) < 0.001 &&
-    Math.Abs(leftDuringDrag2 - canvasLeftMid) < 0.001 && Math.Abs(widthDuringDrag2 - canvasWidthMid) < 0.001 &&
+   var stripPersisted = ReadPreferencesForPersistence();
+   ExitStripMode();
+   Width = stripPersisted.Width;
+   Left = stripPersisted.Left;
+   check(Math.Abs(leftDuringDrag1 - stripWinLeft0) < 0.001 && Math.Abs(widthDuringDrag1 - stripWinWidth0) < 0.001 &&
+    Math.Abs(leftDuringDrag2 - stripWinLeft0) < 0.001 && Math.Abs(widthDuringDrag2 - stripWinWidth0) < 0.001 &&
     frameW2 > frameW1 + 80 &&
-    Math.Abs(Width - 730) < 0.5 && Math.Abs(Left - 190) < 0.5,
-    string.Format("Window: GPU horizontal resize keeps top-level window stationary during drag and commits cleanly (f1={0:0.0}, f2={1:0.0}, finalW={2:0.0}, finalL={3:0.0})",
-     frameW1, frameW2, Width, Left));
+    Math.Abs(stripPersisted.Width - 730) < 0.5 && Math.Abs(stripPersisted.Left - 190) < 0.5,
+    string.Format("Window: Route B strip horizontal resize keeps top-level window stationary and persists exact visual bounds (f1={0:0.0}, f2={1:0.0}, finalW={2:0.0}, finalL={3:0.0})",
+     frameW1, frameW2, stripPersisted.Width, stripPersisted.Left));
 
    // Pure line-synced long lyric timed one-way scroll (head hold -> linear travel -> tail hold, no reverse, secondary stays quiet)
    Width = LyricsLayoutMetrics.MinimumWidth;
