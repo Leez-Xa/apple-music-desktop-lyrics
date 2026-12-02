@@ -710,7 +710,7 @@ namespace AMLyrics {
    Border inner = new Border {
     Width = 20,
     Height = 20,
-    CornerRadius = new CornerRadius(2),
+    CornerRadius = new CornerRadius(6),
     BorderThickness = new Thickness(1),
     BorderBrush = SwatchInnerBorderBrush,
     Background = new SolidColorBrush(swatchColor)
@@ -718,7 +718,7 @@ namespace AMLyrics {
    Border frame = new Border {
     BorderThickness = new Thickness(2),
     Padding = new Thickness(1),
-    CornerRadius = new CornerRadius(3),
+    CornerRadius = new CornerRadius(8),
     Margin = new Thickness(2),
     Background = Brushes.Transparent,
     BorderBrush = Brushes.Transparent,
@@ -761,14 +761,14 @@ namespace AMLyrics {
    Border inner = new Border {
     Width = 20,
     Height = 20,
-    CornerRadius = new CornerRadius(2),
+    CornerRadius = new CornerRadius(6),
     BorderThickness = new Thickness(1),
     Child = plusLabel
    };
    Border frame = new Border {
     BorderThickness = new Thickness(2),
     Padding = new Thickness(1),
-    CornerRadius = new CornerRadius(3),
+    CornerRadius = new CornerRadius(8),
     Margin = new Thickness(2),
     Background = Brushes.Transparent,
     Focusable = true,
@@ -799,11 +799,20 @@ namespace AMLyrics {
    surface = new Grid {
     Width = SvCanvasWidth,
     Height = SvCanvasHeight,
-    ClipToBounds = true,
+    ClipToBounds = false,
     Cursor = Cursors.Cross,
     Background = Brushes.Transparent
    };
    AutomationProperties.SetName(surface, "饱和度与明度调色区域");
+
+   RectangleGeometry svClip = new RectangleGeometry(new Rect(0, 0, SvCanvasWidth, SvCanvasHeight), 4, 4);
+   svClip.Freeze();
+   Grid gradientLayers = new Grid {
+    Width = SvCanvasWidth,
+    Height = SvCanvasHeight,
+    Clip = svClip,
+    IsHitTestVisible = false
+   };
 
    baseLayer = new Border { Background = Brushes.Red, IsHitTestVisible = false };
    Border saturationLayer = new Border {
@@ -822,28 +831,36 @@ namespace AMLyrics {
      new Point(0, 0),
      new Point(0, 1))
    };
+   Border innerFrame = new Border {
+    IsHitTestVisible = false,
+    CornerRadius = new CornerRadius(4),
+    BorderBrush = SwatchInnerBorderBrush,
+    BorderThickness = new Thickness(1)
+   };
+   gradientLayers.Children.Add(baseLayer);
+   gradientLayers.Children.Add(saturationLayer);
+   gradientLayers.Children.Add(valueLayer);
+   gradientLayers.Children.Add(innerFrame);
 
-   Canvas overlay = new Canvas { IsHitTestVisible = false };
+   Canvas overlay = new Canvas { IsHitTestVisible = false, ClipToBounds = false };
    outerCursor = new Ellipse {
-    Width = 12,
-    Height = 12,
-    Stroke = Brushes.Black,
-    StrokeThickness = 1.5,
+    Width = 9,
+    Height = 9,
+    Stroke = CharcoalBrush,
+    StrokeThickness = 1.4,
     Fill = Brushes.Transparent
    };
    innerCursor = new Ellipse {
-    Width = 10,
-    Height = 10,
+    Width = 7,
+    Height = 7,
     Stroke = Brushes.White,
-    StrokeThickness = 1.5,
+    StrokeThickness = 1.4,
     Fill = Brushes.Transparent
    };
    overlay.Children.Add(outerCursor);
    overlay.Children.Add(innerCursor);
 
-   surface.Children.Add(baseLayer);
-   surface.Children.Add(saturationLayer);
-   surface.Children.Add(valueLayer);
+   surface.Children.Add(gradientLayers);
    surface.Children.Add(overlay);
 
    surface.MouseLeftButtonDown += OnSvMouseDown;
@@ -852,9 +869,9 @@ namespace AMLyrics {
    surface.LostMouseCapture += (s, e) => { draggingSv = false; };
 
    return new Border {
-    BorderBrush = SwatchInnerBorderBrush,
-    BorderThickness = new Thickness(1),
-    CornerRadius = new CornerRadius(2),
+    Background = Brushes.Transparent,
+    BorderThickness = new Thickness(0),
+    ClipToBounds = false,
     Child = surface
    };
   }
@@ -863,8 +880,9 @@ namespace AMLyrics {
    surface = new Grid {
     Width = HueBarWidth,
     Height = HueBarHeight,
-    ClipToBounds = true,
-    Cursor = Cursors.SizeNS
+    ClipToBounds = false,
+    Cursor = Cursors.SizeNS,
+    Background = Brushes.Transparent
    };
    AutomationProperties.SetName(surface, "色相滑块条");
 
@@ -879,13 +897,30 @@ namespace AMLyrics {
    rainbow.GradientStops.Add(new GradientStop(Color.FromRgb(0, 0, 255), 4.0 / 6.0));
    rainbow.GradientStops.Add(new GradientStop(Color.FromRgb(255, 0, 255), 5.0 / 6.0));
    rainbow.GradientStops.Add(new GradientStop(Color.FromRgb(255, 0, 0), 1.0));
-   surface.Background = rainbow;
 
-   Canvas indicatorOverlay = new Canvas { IsHitTestVisible = false };
-   indicator = new Border {
+   RectangleGeometry hueClip = new RectangleGeometry(new Rect(0, 0, HueBarWidth, HueBarHeight), 6, 6);
+   hueClip.Freeze();
+   Grid rainbowLayer = new Grid {
     Width = HueBarWidth,
+    Height = HueBarHeight,
+    Clip = hueClip,
+    IsHitTestVisible = false
+   };
+   rainbowLayer.Children.Add(new Border { Background = rainbow, IsHitTestVisible = false });
+   rainbowLayer.Children.Add(new Border {
+    CornerRadius = new CornerRadius(6),
+    BorderBrush = SwatchInnerBorderBrush,
+    BorderThickness = new Thickness(1),
+    IsHitTestVisible = false
+   });
+   surface.Children.Add(rainbowLayer);
+
+   Canvas indicatorOverlay = new Canvas { IsHitTestVisible = false, ClipToBounds = false };
+   indicator = new Border {
+    Width = HueBarWidth + 2,
     Height = 5,
-    BorderBrush = Brushes.Black,
+    CornerRadius = new CornerRadius(2.5),
+    BorderBrush = CharcoalBrush,
     BorderThickness = new Thickness(1),
     Background = Brushes.White
    };
@@ -898,9 +933,9 @@ namespace AMLyrics {
    surface.LostMouseCapture += (s, e) => { draggingHue = false; };
 
    return new Border {
-    BorderBrush = SwatchInnerBorderBrush,
-    BorderThickness = new Thickness(1),
-    CornerRadius = new CornerRadius(2),
+    Background = Brushes.Transparent,
+    BorderThickness = new Thickness(0),
+    ClipToBounds = false,
     Child = surface
    };
   }
@@ -977,13 +1012,13 @@ namespace AMLyrics {
 
     double cursorX = currentSaturation * SvCanvasWidth;
     double cursorY = (1.0 - currentValue) * SvCanvasHeight;
-    Canvas.SetLeft(svOuterCursor, cursorX - 6.0);
-    Canvas.SetTop(svOuterCursor, cursorY - 6.0);
-    Canvas.SetLeft(svInnerCursor, cursorX - 5.0);
-    Canvas.SetTop(svInnerCursor, cursorY - 5.0);
+    Canvas.SetLeft(svOuterCursor, cursorX - 4.5);
+    Canvas.SetTop(svOuterCursor, cursorY - 4.5);
+    Canvas.SetLeft(svInnerCursor, cursorX - 3.5);
+    Canvas.SetTop(svInnerCursor, cursorY - 3.5);
 
     double hueY = Clamp(currentHue / 360.0, 0.0, 1.0) * HueBarHeight;
-    Canvas.SetLeft(hueIndicator, 0.0);
+    Canvas.SetLeft(hueIndicator, -1.0);
     Canvas.SetTop(hueIndicator, Clamp(hueY - 2.5, 0.0, HueBarHeight - 5.0));
 
     currentPreviewSwatch.Background = new SolidColorBrush(rgb);
@@ -1291,11 +1326,31 @@ namespace AMLyrics {
    style.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(1)));
    style.Setters.Add(new Setter(TextBoxBase.SelectionBrushProperty, MetricBlueBrush));
    style.Setters.Add(new Setter(TextBoxBase.SelectionTextBrushProperty, PaperWhiteBrush));
+   style.Setters.Add(new Setter(UIElement.SnapsToDevicePixelsProperty, true));
+
+   ControlTemplate tpl = new ControlTemplate(typeof(TextBox));
+   FrameworkElementFactory bd = new FrameworkElementFactory(typeof(Border));
+   bd.Name = "bd";
+   bd.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
+   bd.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(Control.BorderBrushProperty));
+   bd.SetValue(Border.BorderThicknessProperty, new TemplateBindingExtension(Control.BorderThicknessProperty));
+   bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(10));
+   bd.SetValue(UIElement.SnapsToDevicePixelsProperty, true);
+
+   FrameworkElementFactory host = new FrameworkElementFactory(typeof(ScrollViewer));
+   host.Name = "PART_ContentHost";
+   host.SetValue(UIElement.FocusableProperty, false);
+   host.SetValue(ScrollViewer.HorizontalScrollBarVisibilityProperty, ScrollBarVisibility.Hidden);
+   host.SetValue(ScrollViewer.VerticalScrollBarVisibilityProperty, ScrollBarVisibility.Hidden);
+   host.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+   bd.AppendChild(host);
+   tpl.VisualTree = bd;
 
    Trigger focus = new Trigger { Property = UIElement.IsKeyboardFocusWithinProperty, Value = true };
-   focus.Setters.Add(new Setter(Control.BorderBrushProperty, MetricBlueBrush));
-   style.Triggers.Add(focus);
+   focus.Setters.Add(new Setter(Border.BorderBrushProperty, MetricBlueBrush, "bd"));
+   tpl.Triggers.Add(focus);
 
+   style.Setters.Add(new Setter(Control.TemplateProperty, tpl));
    return style;
   }
 

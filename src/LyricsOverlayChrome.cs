@@ -695,6 +695,22 @@ namespace AMLyrics {
    }
   }
 
+  internal void SetManualResizeFrame(double offsetX, double visualWidth) {
+   frame.BeginAnimation(FrameworkElement.WidthProperty, null);
+   adaptiveVisualWidth = double.NaN;
+   adaptiveTargetWidth = double.NaN;
+   frame.HorizontalAlignment = HorizontalAlignment.Left;
+   frame.Width = Math.Max(0, visualWidth - 4);
+   frame.Margin = new Thickness(Math.Max(0, offsetX) + 2, 0, 2, 2);
+  }
+
+  internal void ClearManualResizeFrame() {
+   frame.BeginAnimation(FrameworkElement.WidthProperty, null);
+   frame.HorizontalAlignment = HorizontalAlignment.Stretch;
+   frame.Width = double.NaN;
+   frame.Margin = new Thickness(2, 0, 2, 2);
+  }
+
   CustomPopupPlacement[] PlaceToolbar(Size popupSize, Size targetSize, Point offset) {
    if (orientation == LyricsOrientation.Vertical) {
     double top = (targetSize.Height - popupSize.Height) / 2;

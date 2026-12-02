@@ -117,6 +117,7 @@ namespace AMLyrics {
     SetHighRefreshRendering(false);
     return;
    }
+   if (dragging) return;
    long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
    double elapsedSeconds = (nowTicks - lastRenderTimestamp) / (double)System.Diagnostics.Stopwatch.Frequency;
    double minIntervalSeconds = displaySettings.AnimationFps <= 60 ? (1.0 / 62.0) : (1.0 / 125.0);
@@ -151,6 +152,7 @@ namespace AMLyrics {
    current.ClearLineTimeWindow();
    ResetLineSwitchAnimation();
    current.BackgroundVocals = "";
+   currentHasDuetAgents = false;
    current.HorizontalAnchor = LyricsHorizontalAnchor.Center;
    next.HorizontalAnchor = LyricsHorizontalAnchor.Center;
    third.HorizontalAnchor = LyricsHorizontalAnchor.Center;
@@ -196,6 +198,7 @@ namespace AMLyrics {
    } else if (switchingVersion) {
     switchVersionLabel = "切换中...";
    }
+   settingsPanel.SetDuetTrackActive(currentHasDuetAgents);
    settingsPanel.Apply(displaySettings, currentSourceText, detail, timingSummary,
     fresh && track != null && !state.Loading,
     !importing && fresh && track != null,
@@ -297,6 +300,7 @@ namespace AMLyrics {
      displayedLineIndex = nativeSnap.ActiveIndex;
      current.ClearLineTimeWindow();
      current.BackgroundVocals = resolvedLive.BackgroundVocals;
+     currentHasDuetAgents = false;
      current.HorizontalAnchor = LyricsHorizontalAnchor.Center;
      next.HorizontalAnchor = LyricsHorizontalAnchor.Center;
      third.HorizontalAnchor = LyricsHorizontalAnchor.Center;
@@ -398,6 +402,7 @@ namespace AMLyrics {
    ApplyTrackLayoutMode(resolved.ShowSecondary, resolved.ShowTertiary);
    LyricLine activeLine = (index >= 0 && index < doc.Lines.Count) ? doc.Lines[index] : null;
    bool lineHasWords = activeLine != null && activeLine.HasWordTiming;
+   currentHasDuetAgents = resolved.HasDuetAgents;
    LyricsHorizontalAnchor anchor = LyricsLayoutMetrics.ResolveHorizontalAnchor(displaySettings.DuetAlignmentEnabled, resolved.HasDuetAgents, resolved.IsSecondaryAgent);
    current.HorizontalAnchor = anchor;
    next.HorizontalAnchor = anchor;
@@ -1315,6 +1320,28 @@ namespace AMLyrics {
     string.Format("Window: Pure Mode keeps top-level window stationary (0.00 DIP drift) while centered backdrop adapts (shortW={0:0.0}, longW={1:0.0})",
      shortW, longW));
 
+   // Duet split alignment pauses Pure Mode shrinking so left/right duet lyrics stay inside the full-width frame
+   current.SetLyricLine("前奏", null);
+   next.SetLyricLine("There was something in the air", null);
+   displaySettings.DuetAlignmentEnabled = true;
+   currentHasDuetAgents = true;
+   UpdateLayout();
+   ApplyAdaptiveWidthStep(0.08);
+   UpdateLayout();
+   bool duetPausedAdaptive = !IsPureAdaptiveWidthActive && double.IsNaN(overlayChrome.CurrentAdaptiveVisualWidth);
+   displaySettings.DuetAlignmentEnabled = false;
+   ApplyAdaptiveWidthStep(0.08);
+   UpdateLayout();
+   bool duetDisabledResumesAdaptive = IsPureAdaptiveWidthActive && !double.IsNaN(overlayChrome.CurrentAdaptiveVisualWidth) && overlayChrome.CurrentAdaptiveVisualWidth < Width;
+   displaySettings.DuetAlignmentEnabled = true;
+   currentHasDuetAgents = false;
+   ApplyAdaptiveWidthStep(0.08);
+   UpdateLayout();
+   bool nonDuetResumesAdaptive = IsPureAdaptiveWidthActive && !double.IsNaN(overlayChrome.CurrentAdaptiveVisualWidth) && overlayChrome.CurrentAdaptiveVisualWidth < Width;
+   check(duetPausedAdaptive && duetDisabledResumesAdaptive && nonDuetResumesAdaptive,
+    string.Format("Window: Duet split alignment pauses Pure Mode shrinking and resumes on non-duet or toggle-off (paused={0}, offResumed={1}, nonDuetResumed={2})",
+     duetPausedAdaptive, duetDisabledResumesAdaptive, nonDuetResumesAdaptive));
+
    // 2-track to 3-track + BackgroundVocals height growth keeps hover toolbar outside bottom edge
    CloseSettings();
    displaySettings.AdaptiveWidthEnabled = false;
@@ -1386,6 +1413,54 @@ namespace AMLyrics {
    bool horizRestoredOff = settingsPanel.AdaptiveWidthSwitch.IsEnabled && settingsPanel.AdaptiveWidthSwitch.IsChecked == false;
    check(horizOnStart && vertFromOn && horizRestoredOn && horizOffStart && vertFromOff && horizRestoredOff,
     "Window: Vertical mode unchecks and disables AdaptiveWidthSwitch and switching back to Horizontal remembers the prior ON/OFF choice");
+
+   // Duet track + DuetAlignmentEnabled auto-disables Pure Mode switch in settings panel and remembers prior ON/OFF choice
+   displaySettings.Orientation = LyricsOrientation.Horizontal;
+   displaySettings.AdaptiveWidthEnabled = true;
+   displaySettings.DuetAlignmentEnabled = true;
+   ApplyDisplaySettings();
+   settingsPanel.SetDuetTrackActive(false);
+   settingsPanel.ApplyAppearance(displaySettings);
+   bool duetOnBefore = settingsPanel.AdaptiveWidthSwitch.IsEnabled && settingsPanel.AdaptiveWidthSwitch.IsChecked == true;
+   settingsPanel.SetDuetTrackActive(true);
+   bool duetDisabledFromOn = !settingsPanel.AdaptiveWidthSwitch.IsEnabled && settingsPanel.AdaptiveWidthSwitch.IsChecked == false;
+   settingsPanel.SetDuetTrackActive(false);
+   bool duetRestoredOn = settingsPanel.AdaptiveWidthSwitch.IsEnabled && settingsPanel.AdaptiveWidthSwitch.IsChecked == true;
+   settingsPanel.AdaptiveWidthSwitch.IsChecked = false;
+   bool duetOffBefore = settingsPanel.AdaptiveWidthSwitch.IsEnabled && settingsPanel.AdaptiveWidthSwitch.IsChecked == false;
+   settingsPanel.SetDuetTrackActive(true);
+   bool duetDisabledFromOff = !settingsPanel.AdaptiveWidthSwitch.IsEnabled && settingsPanel.AdaptiveWidthSwitch.IsChecked == false;
+   settingsPanel.SetDuetTrackActive(false);
+   bool duetRestoredOff = settingsPanel.AdaptiveWidthSwitch.IsEnabled && settingsPanel.AdaptiveWidthSwitch.IsChecked == false;
+   check(duetOnBefore && duetDisabledFromOn && duetRestoredOn && duetOffBefore && duetDisabledFromOff && duetRestoredOff,
+    "Window: Duet track unchecks and disables AdaptiveWidthSwitch and remembers prior ON/OFF choice on return");
+
+   // GPU-smooth horizontal resize keeps top-level window stationary during drag and commits exact bounds on release
+   displaySettings.Orientation = LyricsOrientation.Horizontal;
+   displaySettings.AdaptiveWidthEnabled = false;
+   ApplyDisplaySettings();
+   Width = 680;
+   userMaxWidth = 680;
+   Left = 240;
+   UpdateLayout();
+   StartResizeSession(ResizeEdge.Left, new Point(0, 0));
+   double canvasLeftMid = Left;
+   double canvasWidthMid = Width;
+   ApplyResizeDelta(40, 0);
+   double leftDuringDrag1 = Left;
+   double widthDuringDrag1 = Width;
+   double frameW1 = overlayChrome.Frame.Width;
+   ApplyResizeDelta(-50, 0);
+   double leftDuringDrag2 = Left;
+   double widthDuringDrag2 = Width;
+   double frameW2 = overlayChrome.Frame.Width;
+   FinishResize(true);
+   check(Math.Abs(leftDuringDrag1 - canvasLeftMid) < 0.001 && Math.Abs(widthDuringDrag1 - canvasWidthMid) < 0.001 &&
+    Math.Abs(leftDuringDrag2 - canvasLeftMid) < 0.001 && Math.Abs(widthDuringDrag2 - canvasWidthMid) < 0.001 &&
+    frameW2 > frameW1 + 80 &&
+    Math.Abs(Width - 730) < 0.5 && Math.Abs(Left - 190) < 0.5,
+    string.Format("Window: GPU horizontal resize keeps top-level window stationary during drag and commits cleanly (f1={0:0.0}, f2={1:0.0}, finalW={2:0.0}, finalL={3:0.0})",
+     frameW1, frameW2, Width, Left));
 
    // Pure line-synced long lyric timed one-way scroll (head hold -> linear travel -> tail hold, no reverse, secondary stays quiet)
    Width = LyricsLayoutMetrics.MinimumWidth;
