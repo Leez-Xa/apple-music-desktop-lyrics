@@ -52,12 +52,16 @@ namespace AMLyrics {
     UseCookies = false,
     UseDefaultCredentials = false,
     AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
-   }, null, null) {
+   }, true, null, null) {
   }
 
-  public AmllTtmlLyricsProvider(HttpMessageHandler handler, string indexUrl = null, string rawBaseUrl = null) {
+  public AmllTtmlLyricsProvider(HttpMessageHandler handler, string indexUrl = null, string rawBaseUrl = null)
+   : this(handler, true, indexUrl, rawBaseUrl) {
+  }
+
+  internal AmllTtmlLyricsProvider(HttpMessageHandler handler, bool disposeHandler, string indexUrl = null, string rawBaseUrl = null) {
    ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
-   client = new HttpClient(handler, true) {
+   client = new HttpClient(handler, disposeHandler) {
     Timeout = TimeSpan.FromSeconds(20),
     MaxResponseContentBufferSize = 32 * 1024 * 1024
    };

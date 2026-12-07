@@ -71,8 +71,13 @@ namespace AMLyrics {
    public bool SearchedAll;
   }
   public const int MaxCandidates = 3;
-  static readonly Regex FractionalStampLine = new Regex(@"^\s*\[\d{1,4}:[0-5]?\d[\.:]\d{1,3}\]", RegexOptions.Compiled);
-  readonly HttpClient client;
+  static readonly Regex FractionalStampLine = new Regex(@"^\s*\[\d{1,4}:[0-5]?\d[\.:]\d{1,3}\]");
+  readonly object clientGate = new object();
+  readonly Func<HttpMessageHandler> handlerFactory;
+  readonly bool disposeHandler;
+  HttpMessageHandler injectedHandler;
+  HttpClient client;
+  bool disposed;
   readonly object gate = new object();
   readonly Dictionary<string,Cached> cache = new Dictionary<string,Cached>();
   readonly Dictionary<string,int> preferredIds = new Dictionary<string,int>();
@@ -80,12 +85,33 @@ namespace AMLyrics {
   static readonly Random backoffRandom = new Random();
   static readonly SemaphoreSlim requests = new SemaphoreSlim(1,1);
   static DateTime blockedUntil = DateTime.MinValue, lastRequest = DateTime.MinValue;
-  public LrclibLyricsProvider() : this(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false, UseDefaultCredentials = false }) {}
-  public LrclibLyricsProvider(HttpMessageHandler handler) {
-   ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
-   client = new HttpClient(handler, true) { Timeout = TimeSpan.FromSeconds(12), MaxResponseContentBufferSize = 2 * 1024 * 1024 };
-   client.DefaultRequestHeaders.UserAgent.ParseAdd("AMDesktopLyrics/0.2 (personal Windows client; https://lrclib.net/docs)");
-   client.DefaultRequestHeaders.Accept.ParseAdd("application/json");
+  public LrclibLyricsProvider() : this((Func<HttpMessageHandler>)CreateDefaultHandler, true) {}
+  public LrclibLyricsProvider(HttpMessageHandler handler) : this(handler, true) {}
+  internal LrclibLyricsProvider(HttpMessageHandler handler, bool disposeHandler) {
+   this.injectedHandler = handler;
+   this.handlerFactory = CreateDefaultHandler;
+   this.disposeHandler = disposeHandler;
+  }
+  internal LrclibLyricsProvider(Func<HttpMessageHandler> handlerFactory, bool disposeHandler) {
+   this.handlerFactory = handlerFactory ?? CreateDefaultHandler;
+   this.disposeHandler = disposeHandler;
+  }
+  static HttpMessageHandler CreateDefaultHandler() {
+   return new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false, UseDefaultCredentials = false };
+  }
+  HttpClient GetClient() {
+   lock (clientGate) {
+    if (disposed) throw new ObjectDisposedException("LrclibLyricsProvider");
+    if (client == null) {
+     ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+     HttpMessageHandler handler = injectedHandler ?? handlerFactory();
+     var created = new HttpClient(handler, disposeHandler) { Timeout = TimeSpan.FromSeconds(12), MaxResponseContentBufferSize = 2 * 1024 * 1024 };
+     created.DefaultRequestHeaders.UserAgent.ParseAdd("AMDesktopLyrics/0.2 (personal Windows client; https://lrclib.net/docs)");
+     created.DefaultRequestHeaders.Accept.ParseAdd("application/json");
+     client = created;
+    }
+    return client;
+   }
   }
   static string Escape(string text) { return Uri.EscapeDataString(text ?? ""); }
   async Task<string> FetchAsync(string relative, CancellationToken token) {
@@ -98,7 +124,7 @@ namespace AMLyrics {
     lock (rateGate) delay = 400 - (DateTime.UtcNow - lastRequest).TotalMilliseconds;
     if (delay > 0) await Task.Delay((int)Math.Ceiling(delay), token).ConfigureAwait(false);
     lock (rateGate) lastRequest = DateTime.UtcNow;
-    using (var response = await client.GetAsync("https://lrclib.net" + relative, token).ConfigureAwait(false)) {
+    using (var response = await GetClient().GetAsync("https://lrclib.net" + relative, token).ConfigureAwait(false)) {
      if ((int)response.StatusCode == 429) {
       double seconds = 60;
       var retry = response.Headers.RetryAfter;
@@ -476,6 +502,21 @@ namespace AMLyrics {
    string key = BuildCacheKey(track, track.DurationSeconds);
    lock (gate) cache.Remove(key);
   }
-  public void Dispose() { client.Dispose(); }
+  public void Dispose() {
+   HttpClient toDispose = null;
+   HttpMessageHandler handlerToDispose = null;
+   lock (clientGate) {
+    if (disposed) return;
+    disposed = true;
+    toDispose = client;
+    client = null;
+    if (toDispose == null && disposeHandler) {
+     handlerToDispose = injectedHandler;
+    }
+    injectedHandler = null;
+   }
+   if (toDispose != null) toDispose.Dispose();
+   else if (handlerToDispose != null) handlerToDispose.Dispose();
+  }
  }
 }

@@ -201,8 +201,8 @@ namespace AMLyrics {
   }
  }
  public static class LrcParser {
-  static readonly Regex Stamp = new Regex(@"\[(\d{1,4}):([0-5]?\d)(?:[\.:](\d{1,3}))?\]", RegexOptions.Compiled);
-  static readonly Regex WordStamp = new Regex(@"<(\d{1,4}):([0-5]?\d)(?:[\.:](\d{1,3}))?>", RegexOptions.Compiled);
+  static readonly Regex Stamp = new Regex(@"\[(\d{1,4}):([0-5]?\d)(?:[\.:](\d{1,3}))?\]");
+  static readonly Regex WordStamp = new Regex(@"<(\d{1,4}):([0-5]?\d)(?:[\.:](\d{1,3}))?>");
   static readonly Regex Offset = new Regex(@"\[offset:([+-]?\d+)\]", RegexOptions.IgnoreCase);
   static readonly Regex Metadata = new Regex(@"^\[(ar|al|ti|au|by|re|ve|length|offset):.*\]$", RegexOptions.IgnoreCase);
 

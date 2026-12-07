@@ -8,7 +8,7 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Threading;
-using Forms = System.Windows.Forms;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace AMLyrics {
@@ -24,7 +24,8 @@ namespace AMLyrics {
   readonly LocalLyricsProvider local;
   readonly LyricSession lyrics;
   readonly MultiSourceLyricsProvider online;
-  readonly AppleMusicNativeLyricsService nativeLyrics;
+  AppleMusicNativeLyricsService nativeLyricsInstance;
+  bool mediaPollingActive;
   readonly LyricTiming timing = new LyricTiming();
   readonly PlaybackClock playbackClock = new PlaybackClock();
   readonly SweepTimeSmoother sweepSmoother = new SweepTimeSmoother();
@@ -73,7 +74,6 @@ namespace AMLyrics {
   string currentTimingLabel = "默认";
   string currentLanguageStatus = string.Empty;
   string currentProviderId = string.Empty;
-  System.Drawing.Icon customTrayIcon;
   readonly Grid contentRoot;
   readonly Grid tracks;
   readonly Border leftResizeHandle;
@@ -84,8 +84,7 @@ namespace AMLyrics {
   double selectedDuration;
   DateTime retryAt = DateTime.MaxValue;
   readonly DispatcherTimer timer;
-  readonly Forms.NotifyIcon tray;
-  readonly Forms.ToolStripMenuItem trayLockItem;
+  NativeTrayIcon trayIcon;
   string selectedKey = "";
   string notice = "";
   string noticeKey = "";
@@ -116,15 +115,6 @@ namespace AMLyrics {
   [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr hwnd, int id);
   [DllImport("user32.dll", SetLastError = true)] static extern bool GetWindowRect(IntPtr hWnd, out NativeRect lpRect);
   static Brush Brush(string hex) { var b = (SolidColorBrush)new BrushConverter().ConvertFromString(hex); b.Freeze(); return b; }
-  static System.Drawing.Icon LoadAppTrayIcon() {
-   try {
-    string exePath = System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName;
-    if (!string.IsNullOrWhiteSpace(exePath) && System.IO.File.Exists(exePath)) {
-     return System.Drawing.Icon.ExtractAssociatedIcon(exePath);
-    }
-   } catch { }
-   return null;
-  }
   public LyricsWindow(IMediaSource media, LocalLyricsProvider local, bool smoke, bool autoLaunch = false, string settingsPath = null) {
    smokeMode = smoke;
    autoLaunchMode = autoLaunch;
@@ -132,7 +122,6 @@ namespace AMLyrics {
    preferencesStore = new LyricsPreferencesStore(settingsPath);
    this.media = media; this.local = local;
    online = media is TestMediaSource ? null : new MultiSourceLyricsProvider();
-   nativeLyrics = media is TestMediaSource ? null : new AppleMusicNativeLyricsService();
    lyrics = new LyricSession(online == null ? new LyricsProviders(local) : new LyricsProviders(local, online));
    displaySettings.Normalize();
    Title = "Apple Music 桌面歌词";
@@ -237,11 +226,11 @@ namespace AMLyrics {
    contentRoot.MouseMove += (s,e) => {
     if (!dragging || !stripModeActive) return;
     Point cur = PointToScreen(e.GetPosition(this));
-    Forms.Screen targetScreen = null;
-    try { targetScreen = Forms.Screen.FromPoint(new System.Drawing.Point((int)Math.Round(cur.X), (int)Math.Round(cur.Y))); } catch { }
+    NativeDisplayMonitor targetScreen = null;
+    try { targetScreen = NativeDisplayHelper.GetMonitorFromPoint((int)Math.Round(cur.X), (int)Math.Round(cur.Y)); } catch { }
     IntPtr hwnd = handle != IntPtr.Zero ? handle : new WindowInteropHelper(this).Handle;
     if (targetScreen != null && hwnd != IntPtr.Zero) {
-     Rect targetWa = ScreenWorkAreaDip(targetScreen, hwnd);
+     Rect targetWa = MonitorWorkAreaDip(targetScreen, hwnd);
      if (targetWa.Width > 0 && (Math.Abs(targetWa.Left - stripWorkArea.Left) > 1.0 || Math.Abs(targetWa.Width - stripWorkArea.Width) > 1.0)) {
       stripWorkArea = targetWa;
       ApplyStripWindowWidth(stripWorkArea.Left, stripWorkArea.Width);
@@ -299,23 +288,20 @@ namespace AMLyrics {
    Bind(Key.H, ModifierKeys.Control, () => SetEnabled(false)); Bind(Key.OemPlus, ModifierKeys.Control, () => ResizeLyrics(2));
    Bind(Key.Add, ModifierKeys.Control, () => ResizeLyrics(2)); Bind(Key.OemMinus, ModifierKeys.Control, () => ResizeLyrics(-2));
    Bind(Key.Subtract, ModifierKeys.Control, () => ResizeLyrics(-2));
-   if (!smoke) {
-    customTrayIcon = LoadAppTrayIcon();
-    tray = new Forms.NotifyIcon { Text = "Apple Music 桌面歌词 · 双击显示", Icon = customTrayIcon ?? System.Drawing.SystemIcons.Application, Visible = true };
-    var menu = new Forms.ContextMenuStrip();
-    menu.Items.Add("显示歌词", null, (s,e) => Dispatcher.BeginInvoke(new Action(() => SetEnabled(true))));
-    trayLockItem = new Forms.ToolStripMenuItem("锁定歌词（Ctrl+Alt+Shift+L）", null, (s,e) => Dispatcher.BeginInvoke(new Action(() => SetLocked(!overlayChrome.IsLocked))));
-    menu.Items.Add(trayLockItem);
-    menu.Items.Add("退出", null, (s,e) => Dispatcher.BeginInvoke(new Action(ShutdownPreservingEnabled)));
-    tray.ContextMenuStrip = menu; tray.DoubleClick += (s,e) => Dispatcher.BeginInvoke(new Action(() => SetEnabled(true)));
-   }
    SourceInitialized += (s,e) => {
     handle = new WindowInteropHelper(this).Handle;
     if (!smoke) {
      hotkeyRegistered = RegisterHotKey(handle, 1, 0x0001 | 0x0002 | 0x4000, 0x4C);
      lockHotkeyRegistered = RegisterHotKey(handle, 2, 0x0001 | 0x0002 | 0x0004 | 0x4000, 0x4C);
      UpdateHotkeyNotice();
-     HwndSource.FromHwnd(handle).AddHook(WndProc);
+     HwndSource hwndSource = HwndSource.FromHwnd(handle);
+     if (hwndSource != null) hwndSource.AddHook(WndProc);
+     trayIcon = new NativeTrayIcon(handle, "Apple Music 桌面歌词 · 双击显示");
+     trayIcon.DoubleClick += (ts, te) => Dispatcher.BeginInvoke(new Action(() => SetEnabled(true)));
+     trayIcon.ShowLyricsRequested += (ts, te) => Dispatcher.BeginInvoke(new Action(() => SetEnabled(true)));
+     trayIcon.ToggleLockRequested += (ts, te) => Dispatcher.BeginInvoke(new Action(() => SetLocked(!overlayChrome.IsLocked)));
+     trayIcon.ExitRequested += (ts, te) => Dispatcher.BeginInvoke(new Action(ShutdownPreservingEnabled));
+     UpdateTrayLockMenuItem();
     }
    };
    IsKeyboardFocusWithinChanged += (s,e) => {
@@ -358,11 +344,10 @@ namespace AMLyrics {
     closing = true; DetachResizeVsync(); SetHighRefreshRendering(false); timer.Stop(); StopMediaPolling(); SetNativeCacheWatching(false);
     if (online != null) online.NativeCacheArrived -= OnNativeCacheArrived;
     if (settingsPanelInstance != null) settingsPanelInstance.DisposeWindow();
-    hitTestBridge.Dispose(); lyrics.Dispose(); if (nativeLyrics != null) nativeLyrics.Dispose(); if (online != null) online.Dispose(); media.Dispose();
+    hitTestBridge.Dispose(); lyrics.Dispose(); if (nativeLyricsInstance != null) { nativeLyricsInstance.Dispose(); nativeLyricsInstance = null; } if (online != null) online.Dispose(); media.Dispose();
     if (hotkeyRegistered) UnregisterHotKey(handle, 1);
     if (lockHotkeyRegistered) UnregisterHotKey(handle, 2);
-    if (tray != null) { tray.Visible = false; tray.ContextMenuStrip.Dispose(); tray.Dispose(); }
-    if (customTrayIcon != null) { customTrayIcon.Dispose(); customTrayIcon = null; }
+    if (trayIcon != null) { trayIcon.Dispose(); trayIcon = null; }
     try {
      if (Application.Current != null && (Application.Current.MainWindow == null || ReferenceEquals(Application.Current.MainWindow, this))) {
       Application.Current.Shutdown();
@@ -489,9 +474,9 @@ namespace AMLyrics {
   Rect ResolveResizeWorkAreaDip() {
    IntPtr hwnd = handle != IntPtr.Zero ? handle : new WindowInteropHelper(this).Handle;
    if (hwnd != IntPtr.Zero) {
-    IntPtr monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-    if (monitor != IntPtr.Zero) {
-     Rect wa = MonitorWorkAreaDipFromHandle(monitor, hwnd);
+    NativeDisplayMonitor monitor = NativeDisplayHelper.GetMonitorFromHandle(hwnd);
+    if (monitor != null) {
+     Rect wa = MonitorWorkAreaDip(monitor, hwnd);
      if (wa.Width > 0 && wa.Height > 0) return wa;
     }
    }
@@ -748,10 +733,29 @@ namespace AMLyrics {
     StopMediaPolling();
    }
   }
+  [MethodImpl(MethodImplOptions.NoInlining)]
+  internal AppleMusicNativeLyricsService EnsureNativeLyricsService() {
+   if (nativeLyricsInstance != null) return nativeLyricsInstance;
+   if (closing || media is TestMediaSource) return null;
+   var service = CreateNativeLyricsService();
+   if (!string.IsNullOrEmpty(selectedKey)) {
+    service.OnTrackChanged(selectedKey);
+   }
+   service.SetActive(mediaPollingActive);
+   nativeLyricsInstance = service;
+   return service;
+  }
+
+  [MethodImpl(MethodImplOptions.NoInlining)]
+  static AppleMusicNativeLyricsService CreateNativeLyricsService() {
+   return new AppleMusicNativeLyricsService();
+  }
+
   void StartMediaPolling(bool resetSample) {
-   if (nativeLyrics != null) {
-    nativeLyrics.SetPollingPaused(false);
-    nativeLyrics.SetActive(true);
+   mediaPollingActive = true;
+   if (nativeLyricsInstance != null) {
+    nativeLyricsInstance.SetPollingPaused(false);
+    nativeLyricsInstance.SetActive(true);
    }
    var lifecycle = media as IMediaSourceLifecycle;
    if (lifecycle == null) return;
@@ -759,11 +763,12 @@ namespace AMLyrics {
    lifecycle.StartPolling();
   }
   void StopMediaPolling() {
+   mediaPollingActive = false;
    SetNativeCacheWatching(false);
-   if (nativeLyrics != null) {
-    nativeLyrics.SetActive(false);
-    nativeLyrics.SetNeedLiveFallback(false);
-    nativeLyrics.SetPollingPaused(true);
+   if (nativeLyricsInstance != null) {
+    nativeLyricsInstance.SetActive(false);
+    nativeLyricsInstance.SetNeedLiveFallback(false);
+    nativeLyricsInstance.SetPollingPaused(true);
    }
    var lifecycle = media as IMediaSourceLifecycle;
    if (lifecycle != null) lifecycle.StopPolling();
@@ -782,7 +787,7 @@ namespace AMLyrics {
     var state = lyrics.Read();
     bool hasLocalOverride = state.Document != null && !string.IsNullOrEmpty(state.Document.Source) && state.Document.Source.StartsWith("本地", StringComparison.Ordinal);
     if (hasLocalOverride) return;
-    if (nativeLyrics != null) nativeLyrics.InvalidateEnrichedCache(track.Key);
+    if (nativeLyricsInstance != null) nativeLyricsInstance.InvalidateEnrichedCache(track.Key);
     lyrics.ReplaceDocument(track.Key, doc);
     Refresh();
    }));
@@ -1049,7 +1054,7 @@ namespace AMLyrics {
    SavePreferences();
   }
   void UpdateTrayLockMenuItem() {
-   if (trayLockItem != null) trayLockItem.Text = overlayChrome.IsLocked ? "解锁歌词（Ctrl+Alt+Shift+L）" : "锁定歌词（Ctrl+Alt+Shift+L）";
+   if (trayIcon != null) trayIcon.LockMenuText = overlayChrome.IsLocked ? "解锁歌词（Ctrl+Alt+Shift+L）" : "锁定歌词（Ctrl+Alt+Shift+L）";
   }
   internal void UpdateHotkeyNotice() {
    if (!hotkeyRegistered && !lockHotkeyRegistered) hotkeyNotice = "快捷键 Ctrl+Alt+L 和 Ctrl+Alt+Shift+L 已被占用，请通过系统托盘菜单恢复或解锁";
@@ -1072,14 +1077,16 @@ namespace AMLyrics {
     if (hwnd != IntPtr.Zero && IsVisible) {
      double sx, sy;
      if (!TryGetDpiScale(hwnd, out sx, out sy)) { sx = 1.0; sy = 1.0; }
-     System.Drawing.Point cur = Forms.Cursor.Position;
-     double curX = cur.X / sx;
-     double curY = cur.Y / sy;
-     double boxL = stripWorkArea.Left + stripVisualBoxLeftDip;
-     double boxR = boxL + stripVisualBoxWidthDip;
-     double boxT = Top;
-     double boxB = Top + (ActualHeight > 0 ? ActualHeight : MinHeight);
-     if (curX >= boxL && curX <= boxR && curY >= boxT && curY <= boxB) return true;
+     NativePoint cur;
+     if (NativeDisplayHelper.TryGetCursorPos(out cur)) {
+      double curX = cur.X / sx;
+      double curY = cur.Y / sy;
+      double boxL = stripWorkArea.Left + stripVisualBoxLeftDip;
+      double boxR = boxL + stripVisualBoxWidthDip;
+      double boxT = Top;
+      double boxB = Top + (ActualHeight > 0 ? ActualHeight : MinHeight);
+      if (curX >= boxL && curX <= boxR && curY >= boxT && curY <= boxB) return true;
+     }
      return LyricsOverlayHover.IsPointerInsideElement(overlayChrome.HoverToolbarSurface);
     }
    }
@@ -1245,85 +1252,55 @@ namespace AMLyrics {
    if (double.IsNaN(Left) || double.IsNaN(Top) || double.IsNaN(effectiveW) || effectiveW <= 0 || double.IsNaN(effectiveH) || effectiveH <= 0) return;
    IntPtr hwnd = new WindowInteropHelper(this).Handle;
    if (hwnd == IntPtr.Zero) return;
-   Forms.Screen screen = FindScreen(preferredScreenDeviceName);
+   NativeDisplayMonitor screen = FindScreen(preferredScreenDeviceName);
    preferredScreenDeviceName = "";
    if (screen == null) screen = CurrentScreen(hwnd);
-   Rect workArea = ScreenWorkAreaDip(screen, hwnd);
+   Rect workArea = MonitorWorkAreaDip(screen, hwnd);
    Rect visible = LyricsWindowGeometry.KeepVisible(new Rect(Left, Top, effectiveW, effectiveH), workArea, 0);
    Left = visible.Left; Top = visible.Top;
    current.AlignInkToTop = displaySettings.Orientation == LyricsOrientation.Horizontal && visible.Top <= workArea.Top + 0.5;
   }
-  static Forms.Screen FindScreen(string deviceName) {
-   if (string.IsNullOrWhiteSpace(deviceName)) return null;
-   foreach (Forms.Screen screen in Forms.Screen.AllScreens) {
-    if (string.Equals(screen.DeviceName, deviceName, StringComparison.OrdinalIgnoreCase)) return screen;
-   }
-   return null;
+  static NativeDisplayMonitor FindScreen(string deviceName) {
+   return NativeDisplayHelper.FindMonitorByDeviceName(deviceName);
   }
-  Forms.Screen CurrentScreen(IntPtr hwnd) {
+  NativeDisplayMonitor CurrentScreen(IntPtr hwnd) {
    try {
-    if (hwnd != IntPtr.Zero) return Forms.Screen.FromHandle(hwnd);
+    if (hwnd != IntPtr.Zero) {
+     NativeDisplayMonitor mon = NativeDisplayHelper.GetMonitorFromHandle(hwnd);
+     if (mon != null) return mon;
+    }
     if (!double.IsNaN(Left) && !double.IsNaN(Top) && !double.IsNaN(Width)) {
      double scaleX, scaleY;
      if (!TryGetDpiScale(hwnd, out scaleX, out scaleY)) { scaleX = 1.0; scaleY = 1.0; }
-     var point = new System.Drawing.Point(
+     NativeDisplayMonitor mon = NativeDisplayHelper.GetMonitorFromPoint(
       (int)Math.Round((Left + Width / 2) * scaleX),
       (int)Math.Round((Top + Math.Max(1, ActualHeight) / 2) * scaleY));
-     return Forms.Screen.FromPoint(point);
+     if (mon != null) return mon;
     }
    } catch { }
-   return Forms.Screen.PrimaryScreen;
+   return NativeDisplayHelper.GetPrimaryMonitor();
   }
-  const uint MONITOR_DEFAULTTONEAREST = 2;
-  [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
-  struct MonitorInfoNative {
-   public int cbSize;
-   public NativeRect rcMonitor;
-   public NativeRect rcWork;
-   public uint dwFlags;
-  }
-  [System.Runtime.InteropServices.DllImport("user32.dll")]
-  static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
-  [System.Runtime.InteropServices.DllImport("user32.dll")]
-  static extern IntPtr MonitorFromPoint(System.Drawing.Point pt, uint dwFlags);
-  [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Auto)]
-  static extern bool GetMonitorInfo(IntPtr hMonitor, ref MonitorInfoNative lpmi);
-
-  Rect MonitorWorkAreaDipFromHandle(IntPtr monitor, IntPtr hwnd) {
+  Rect MonitorWorkAreaDip(NativeDisplayMonitor monitor, IntPtr hwnd) {
    double scaleX, scaleY;
    if (!TryGetDpiScale(hwnd, out scaleX, out scaleY)) { scaleX = 1.0; scaleY = 1.0; }
-   if (monitor != IntPtr.Zero) {
-    var mi = new MonitorInfoNative { cbSize = System.Runtime.InteropServices.Marshal.SizeOf(typeof(MonitorInfoNative)) };
-    if (GetMonitorInfo(monitor, ref mi)) {
-     double rawW = mi.rcWork.Right - mi.rcWork.Left;
-     double rawH = mi.rcWork.Bottom - mi.rcWork.Top;
-     double rawFullW = mi.rcMonitor.Right - mi.rcMonitor.Left;
-     double primaryDipW = SystemParameters.PrimaryScreenWidth;
-     bool alreadyDip = scaleX > 1.05 && primaryDipW > 0 &&
-      Math.Abs(rawFullW - primaryDipW) < Math.Abs((rawFullW / scaleX) - primaryDipW);
-     double divX = alreadyDip ? 1.0 : scaleX;
-     double divY = alreadyDip ? 1.0 : scaleY;
-     double w = rawW / divX;
-     double h = rawH / divY;
-     if (w > 0 && h > 0) {
-      return new Rect(mi.rcWork.Left / divX, mi.rcWork.Top / divY, w, h);
-     }
+   if (monitor == null && hwnd != IntPtr.Zero) {
+    monitor = NativeDisplayHelper.GetMonitorFromHandle(hwnd);
+   }
+   if (monitor != null) {
+    double rawW = monitor.WorkRight - monitor.WorkLeft;
+    double rawH = monitor.WorkBottom - monitor.WorkTop;
+    double rawFullW = monitor.MonitorRight - monitor.MonitorLeft;
+    if (rawFullW <= 0) rawFullW = rawW;
+    double primaryDipW = SystemParameters.PrimaryScreenWidth;
+    bool alreadyDip = scaleX > 1.05 && primaryDipW > 0 &&
+     Math.Abs(rawFullW - primaryDipW) < Math.Abs((rawFullW / scaleX) - primaryDipW);
+    double divX = alreadyDip ? 1.0 : scaleX;
+    double divY = alreadyDip ? 1.0 : scaleY;
+    double w = rawW / divX;
+    double h = rawH / divY;
+    if (w > 0 && h > 0) {
+     return new Rect(monitor.WorkLeft / divX, monitor.WorkTop / divY, w, h);
     }
-   }
-   return SystemParameters.WorkArea;
-  }
-
-  Rect ScreenWorkAreaDip(Forms.Screen screen, IntPtr hwnd) {
-   IntPtr monitor = IntPtr.Zero;
-   if (screen != null) {
-    var b = screen.WorkingArea;
-    monitor = MonitorFromPoint(new System.Drawing.Point(b.Left + Math.Max(1, b.Width / 2), b.Top + Math.Max(1, b.Height / 2)), MONITOR_DEFAULTTONEAREST);
-   }
-   if (monitor == IntPtr.Zero && hwnd != IntPtr.Zero) {
-    monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-   }
-   if (monitor != IntPtr.Zero) {
-    return MonitorWorkAreaDipFromHandle(monitor, hwnd);
    }
    return SystemParameters.WorkArea;
   }
@@ -1357,8 +1334,10 @@ namespace AMLyrics {
    configurationNotice = result.Succeeded ? string.Empty : "设置未保存：" + result.Error;
   }
   string CurrentScreenDeviceName() {
-   try { return CurrentScreen(new WindowInteropHelper(this).Handle).DeviceName; }
-   catch { return string.Empty; }
+   try {
+    NativeDisplayMonitor screen = CurrentScreen(new WindowInteropHelper(this).Handle);
+    return screen != null ? (screen.DeviceName ?? string.Empty) : string.Empty;
+   } catch { return string.Empty; }
   }
   internal LyricsWindowPreferences ReadPreferencesForPersistence() {
    double persistedWidth = stripModeActive
@@ -1445,6 +1424,7 @@ namespace AMLyrics {
   IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wparam, IntPtr lparam, ref bool handled) {
    if (msg == 0x0312 && wparam.ToInt32() == 1) { WakeFromAutoFade(); SetEnabled(true); handled = true; }
    else if (msg == 0x0312 && wparam.ToInt32() == 2) { WakeFromAutoFade(); SetLocked(!overlayChrome.IsLocked); handled = true; }
+   else if (trayIcon != null && trayIcon.ProcessWindowMessage(msg, wparam, lparam, ref handled)) { return IntPtr.Zero; }
    return IntPtr.Zero;
   }
   public void RestoreWindow() { WakeFromAutoFade(); Refresh(); Show(); WindowState = WindowState.Normal; KeepWindowVisible(); if (ShowActivated) Activate(); }

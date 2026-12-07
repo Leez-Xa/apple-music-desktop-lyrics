@@ -13,12 +13,12 @@ namespace AMLyrics {
    64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105
   };
 
-  static readonly Regex OffsetRegex = new Regex(@"\[offset:([+-]?\d+)\]", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-  static readonly Regex LanguageRegex = new Regex(@"\[language:([A-Za-z0-9+/=\s]+)\]", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-  static readonly Regex LineHeaderRegex = new Regex(@"^\s*\[(\d+),(\d+)\]", RegexOptions.Compiled);
-  static readonly Regex WordTokenRegex = new Regex(@"<(\d+),(\d+)(?:,\d+)?>", RegexOptions.Compiled);
-  static readonly Regex DetectLineRegex = new Regex(@"^\s*\[\d+,\d+\]\s*<\d+,\d+(?:,\d+)?>", RegexOptions.Multiline | RegexOptions.Compiled);
-  static readonly Regex MultiWhitespaceRegex = new Regex(@"\s+", RegexOptions.Compiled);
+  static readonly Regex OffsetRegex = new Regex(@"\[offset:([+-]?\d+)\]", RegexOptions.IgnoreCase);
+  static readonly Regex LanguageRegex = new Regex(@"\[language:([A-Za-z0-9+/=\s]+)\]", RegexOptions.IgnoreCase);
+  static readonly Regex LineHeaderRegex = new Regex(@"^\s*\[(\d+),(\d+)\]");
+  static readonly Regex WordTokenRegex = new Regex(@"<(\d+),(\d+)(?:,\d+)?>");
+  static readonly Regex DetectLineRegex = new Regex(@"^\s*\[\d+,\d+\]\s*<\d+,\d+(?:,\d+)?>", RegexOptions.Multiline);
+  static readonly Regex MultiWhitespaceRegex = new Regex(@"\s+");
 
   public static bool LooksLikeBase64Krc(string text) {
    if (string.IsNullOrWhiteSpace(text)) return false;

@@ -170,10 +170,10 @@ namespace AMLyrics {
  }
 
  public static class YrcParser {
-  static readonly Regex OffsetRegex = new Regex(@"\[offset:([+-]?\d+)\]", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-  static readonly Regex LineHeaderRegex = new Regex(@"^\s*\[(\d+),(\d+)(?:,\d+)?\]", RegexOptions.Compiled);
-  static readonly Regex WordTokenRegex = new Regex(@"\((\d+),(\d+)(?:,\d+)?\)", RegexOptions.Compiled);
-  static readonly Regex DetectLineRegex = new Regex(@"^\s*\[\d+,\d+(?:,\d+)?\]\s*\(\d+,\d+(?:,\d+)?\)", RegexOptions.Multiline | RegexOptions.Compiled);
+  static readonly Regex OffsetRegex = new Regex(@"\[offset:([+-]?\d+)\]", RegexOptions.IgnoreCase);
+  static readonly Regex LineHeaderRegex = new Regex(@"^\s*\[(\d+),(\d+)(?:,\d+)?\]");
+  static readonly Regex WordTokenRegex = new Regex(@"\((\d+),(\d+)(?:,\d+)?\)");
+  static readonly Regex DetectLineRegex = new Regex(@"^\s*\[\d+,\d+(?:,\d+)?\]\s*\(\d+,\d+(?:,\d+)?\)", RegexOptions.Multiline);
 
   public static bool LooksLikeYrc(string text) {
    if (string.IsNullOrWhiteSpace(text)) return false;
@@ -268,11 +268,11 @@ namespace AMLyrics {
  public static class QrcParser {
   static readonly byte[] PrimaryKey = Encoding.ASCII.GetBytes("!@#)(*$%123ZXC!@!@#)(NHL");
   static readonly byte[] ReversedBlockKey = Encoding.ASCII.GetBytes("!@#)(NHL123ZXC!@!@#)(*$%");
-  static readonly Regex OffsetRegex = new Regex(@"\[offset:([+-]?\d+)\]", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-  static readonly Regex LineHeaderRegex = new Regex(@"^\s*\[(\d+),(\d+)\]", RegexOptions.Compiled);
-  static readonly Regex WordTokenRegex = new Regex(@"\((\d+),(\d+)\)", RegexOptions.Compiled);
-  static readonly Regex DetectPlainQrcRegex = new Regex(@"^\s*\[\d+,\d+\][^\r\n(]+\(\d+,\d+\)", RegexOptions.Multiline | RegexOptions.Compiled);
-  static readonly Regex NumericEntityRegex = new Regex(@"&#(x[0-9A-Fa-f]+|\d+);", RegexOptions.Compiled);
+  static readonly Regex OffsetRegex = new Regex(@"\[offset:([+-]?\d+)\]", RegexOptions.IgnoreCase);
+  static readonly Regex LineHeaderRegex = new Regex(@"^\s*\[(\d+),(\d+)\]");
+  static readonly Regex WordTokenRegex = new Regex(@"\((\d+),(\d+)\)");
+  static readonly Regex DetectPlainQrcRegex = new Regex(@"^\s*\[\d+,\d+\][^\r\n(]+\(\d+,\d+\)", RegexOptions.Multiline);
+  static readonly Regex NumericEntityRegex = new Regex(@"&#(x[0-9A-Fa-f]+|\d+);");
 
   public static bool LooksLikeHexPayload(string text) {
    if (string.IsNullOrWhiteSpace(text)) return false;
@@ -586,7 +586,7 @@ namespace AMLyrics {
  }
 
  public static class TtmlParser {
-  static readonly Regex MultiWhitespaceRegex = new Regex(@"\s+", RegexOptions.Compiled);
+  static readonly Regex MultiWhitespaceRegex = new Regex(@"\s+");
 
   public static bool LooksLikeTtml(string text) {
    if (string.IsNullOrWhiteSpace(text)) return false;

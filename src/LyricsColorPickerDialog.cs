@@ -9,7 +9,6 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Effects;
 using System.Windows.Shapes;
-using Forms = System.Windows.Forms;
 
 namespace AMLyrics {
  /// <summary>
@@ -634,19 +633,35 @@ namespace AMLyrics {
 
   void PositionRelativeToOwnerScreen(IntPtr ownerHandle) {
    try {
-    Forms.Screen screen = Forms.Screen.FromHandle(ownerHandle);
-    System.Drawing.Rectangle workingArea = screen.WorkingArea;
+    NativeDisplayMonitor monitor = NativeDisplayHelper.GetMonitorFromHandle(ownerHandle);
+    if (monitor == null) {
+     monitor = NativeDisplayHelper.GetPrimaryMonitor();
+    }
     double scaleX;
     double scaleY;
     if (!TryGetDpiScale(ownerHandle, out scaleX, out scaleY)) {
      scaleX = 1.0;
      scaleY = 1.0;
     }
-    Rect workAreaDip = new Rect(
-     workingArea.Left / scaleX,
-     workingArea.Top / scaleY,
-     workingArea.Width / scaleX,
-     workingArea.Height / scaleY);
+    Rect workAreaDip;
+    if (monitor != null && monitor.WorkRight > monitor.WorkLeft && monitor.WorkBottom > monitor.WorkTop) {
+     double rawW = monitor.WorkRight - monitor.WorkLeft;
+     double rawH = monitor.WorkBottom - monitor.WorkTop;
+     double rawFullW = monitor.MonitorRight - monitor.MonitorLeft;
+     if (rawFullW <= 0) rawFullW = rawW;
+     double primaryDipW = SystemParameters.PrimaryScreenWidth;
+     bool alreadyDip = scaleX > 1.05 && primaryDipW > 0 &&
+      Math.Abs(rawFullW - primaryDipW) < Math.Abs((rawFullW / scaleX) - primaryDipW);
+     double divX = alreadyDip ? 1.0 : scaleX;
+     double divY = alreadyDip ? 1.0 : scaleY;
+     workAreaDip = new Rect(
+      monitor.WorkLeft / divX,
+      monitor.WorkTop / divY,
+      rawW / divX,
+      rawH / divY);
+    } else {
+     workAreaDip = SystemParameters.WorkArea;
+    }
     if (ActualWidth <= 0 || ActualHeight <= 0) {
      Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
     }
@@ -689,12 +704,11 @@ namespace AMLyrics {
    }
 
    try {
-    using (System.Drawing.Graphics g = System.Drawing.Graphics.FromHwnd(ownerHandle)) {
-     if (g.DpiX > 0 && g.DpiY > 0) {
-      scaleX = g.DpiX / 96.0;
-      scaleY = g.DpiY / 96.0;
-      return true;
-     }
+    DpiScale dpi = VisualTreeHelper.GetDpi(this);
+    if (dpi.DpiScaleX > 0 && dpi.DpiScaleY > 0) {
+     scaleX = dpi.DpiScaleX;
+     scaleY = dpi.DpiScaleY;
+     return true;
     }
    } catch {
    }

@@ -19,7 +19,7 @@ namespace AMLyrics {
   const int MaxCandidateFilesToInspect = 12;
   const int DefaultDebounceMs = 200;
 
-  static readonly Regex SongIdFileRegex = new Regex(@"^(\d+)(?:\[\d+\])?\.json$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+  static readonly Regex SongIdFileRegex = new Regex(@"^(\d+)(?:\[\d+\])?\.json$", RegexOptions.IgnoreCase);
 
   readonly string customCacheRoot;
   readonly object gate = new object();

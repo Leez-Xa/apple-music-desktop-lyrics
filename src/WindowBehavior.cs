@@ -86,7 +86,7 @@ namespace AMLyrics {
      versionNoticeKey = key;
      versionNotice = "当前歌曲暂无其他可用词源版本";
     } else if (switched != null) {
-     if (nativeLyrics != null) nativeLyrics.InvalidateEnrichedCache(key);
+     if (nativeLyricsInstance != null) nativeLyricsInstance.InvalidateEnrichedCache(key);
      lyrics.ReplaceDocument(key, switched);
      SavePreferences();
     }
@@ -226,12 +226,12 @@ namespace AMLyrics {
    bool fresh = PlaybackMath.IsFresh(sample, DateTime.UtcNow);
    currentTimingLabel = "默认";
    if (!fresh || sample.Status != "Connected" || sample.Track == null) {
-    if (selectedKey.Length > 0) { selectedKey = ""; lyrics.Clear(); playbackClock.Reset(); autoCalibrator.Reset("", ""); currentProviderId = ""; if (nativeLyrics != null) nativeLyrics.OnTrackChanged(""); }
+    if (selectedKey.Length > 0) { selectedKey = ""; lyrics.Clear(); playbackClock.Reset(); autoCalibrator.Reset("", ""); currentProviderId = ""; if (nativeLyricsInstance != null) nativeLyricsInstance.OnTrackChanged(""); }
     sweepSmoother.Reset();
     ResetLineSwitchAnimation();
     lastAnimatedTrackKey = "";
     lastAnimatedLineText = "";
-    if (nativeLyrics != null) { nativeLyrics.SetLowIntensityPolling(false); nativeLyrics.SetPollingPaused(false); }
+    if (nativeLyricsInstance != null) { nativeLyricsInstance.SetLowIntensityPolling(false); nativeLyricsInstance.SetPollingPaused(false); }
     SetNativeCacheWatching(false);
     overlayChrome.SetPlaybackControlState(false, false, false, false, false);
     if (!(smokeMode && media is TestMediaSource)) UpdateAutoFadeState(DateTime.UtcNow, false, false);
@@ -259,7 +259,7 @@ namespace AMLyrics {
     ResetLineSwitchAnimation();
     lastAnimatedTrackKey = "";
     lastAnimatedLineText = "";
-    if (nativeLyrics != null) nativeLyrics.OnTrackChanged(track.Key);
+    if (nativeLyricsInstance != null) nativeLyricsInstance.OnTrackChanged(track.Key);
     pendingSelection = lyrics.SelectAsync(track);
    }
    var state = lyrics.Read();
@@ -270,19 +270,19 @@ namespace AMLyrics {
    }
    string trackDisplay = LyricsTrackResolver.FormatTrackDisplay(track.Title, track.Artist);
    if (state.Loading) {
-    if (nativeLyrics != null) { nativeLyrics.SetNeedLiveFallback(false); nativeLyrics.SetPollingPaused(false); }
+    if (nativeLyricsInstance != null) { nativeLyricsInstance.SetNeedLiveFallback(false); nativeLyricsInstance.SetPollingPaused(false); }
     string loadingHeading = string.IsNullOrWhiteSpace(trackDisplay) ? "正在自动获取歌词" : trackDisplay;
     Empty(loadingHeading, "", "自动匹配中");
     UpdateSettingsPanel(fresh, track);
     return;
    }
-   if (state.Error.Length > 0) { if (nativeLyrics != null) nativeLyrics.SetPollingPaused(false); Empty("暂时无法获取歌词", state.Error + " 可点击重试。", "稍后自动重试"); currentDetailNotice = state.Error; UpdateSettingsPanel(fresh, track); return; }
-   if (notice.Length > 0 && noticeKey == track.Key) { if (nativeLyrics != null) nativeLyrics.SetPollingPaused(false); Empty("歌词导入未完成", notice, "请重试导入"); UpdateSettingsPanel(fresh, track); return; }
+   if (state.Error.Length > 0) { if (nativeLyricsInstance != null) nativeLyricsInstance.SetPollingPaused(false); Empty("暂时无法获取歌词", state.Error + " 可点击重试。", "稍后自动重试"); currentDetailNotice = state.Error; UpdateSettingsPanel(fresh, track); return; }
+   if (notice.Length > 0 && noticeKey == track.Key) { if (nativeLyricsInstance != null) nativeLyricsInstance.SetPollingPaused(false); Empty("歌词导入未完成", notice, "请重试导入"); UpdateSettingsPanel(fresh, track); return; }
    var doc = state.Document;
    bool hasLocalOverride = doc != null && !string.IsNullOrEmpty(doc.Source) && doc.Source.StartsWith("本地", StringComparison.Ordinal);
    LyricDocument enriched = null;
-   if (doc != null && doc.IsSynchronized && nativeLyrics != null && !hasLocalOverride) {
-    enriched = nativeLyrics.TryEnrich(track.Key, doc) ?? nativeLyrics.TryGetCachedEnriched(track.Key);
+   if (doc != null && doc.IsSynchronized && nativeLyricsInstance != null && !hasLocalOverride) {
+    enriched = nativeLyricsInstance.TryEnrich(track.Key, doc) ?? nativeLyricsInstance.TryGetCachedEnriched(track.Key);
     if (enriched != null) doc = enriched;
    }
    bool docHasRequestedExtra = false;
@@ -303,53 +303,57 @@ namespace AMLyrics {
    }
    bool wantsNativeFallback = !hasLocalOverride && (doc == null || !doc.IsSynchronized ||
     (enriched == null && (displaySettings.ShowTranslation || displaySettings.ShowRomanization) && !docHasRequestedExtra));
-   if (nativeLyrics != null) {
-    nativeLyrics.SetNeedLiveFallback(wantsNativeFallback);
-    if (wantsNativeFallback) nativeLyrics.SetPollingPaused(false);
-   }
-   if (wantsNativeFallback && nativeLyrics != null) {
-    var nativeSnap = nativeLyrics.ReadSnapshot();
-    bool snapSupportsRequested = nativeSnap != null &&
-     nativeSnap.Availability == NativeLyricsAvailability.Available &&
-     nativeSnap.Entries.Count > 0 &&
-     nativeLyrics.IsFreshForCurrentTrack(nativeSnap) &&
-     (doc == null || !doc.IsSynchronized ||
-      (displaySettings.ShowTranslation && nativeSnap.HasTranslation) ||
-      (displaySettings.ShowRomanization && (nativeSnap.HasRomanization ||
-       nativeSnap.Entries.Any(e => e != null && !e.IsInstrumental && KoreanRomanizer.ContainsHangul(e.Text)))));
-    if (snapSupportsRequested) {
-     var liveLines = NativeLyricsAligner.ToLiveLines(nativeSnap);
-     var resolvedLive = LyricsTrackResolver.ResolveLines(liveLines, nativeSnap.ActiveIndex, displaySettings.ShowTranslation, displaySettings.ShowRomanization, displaySettings.LineCountMode, displaySettings.BackgroundVocalsEnabled, false);
-     ApplyTrackLayoutMode(resolvedLive.ShowSecondary, resolvedLive.ShowTertiary);
-     displayedLineIndex = nativeSnap.ActiveIndex;
-     current.ClearLineTimeWindow();
-     current.BackgroundVocals = resolvedLive.BackgroundVocals;
-     currentHasDuetAgents = false;
-     current.HorizontalAnchor = LyricsHorizontalAnchor.Center;
-     next.HorizontalAnchor = LyricsHorizontalAnchor.Center;
-     third.HorizontalAnchor = LyricsHorizontalAnchor.Center;
-     current.SetLyricLine(resolvedLive.Primary, null);
-     next.SetLyricLine(resolvedLive.Secondary, null);
-     third.SetLyricLine(resolvedLive.Tertiary, null);
-     UpdateTimerInterval(track.IsPlaying, false);
-     currentSourceText = "Apple Music 原生歌词（实时跟随）";
-     currentStatusText = track.IsPlaying ? "原生同步中" : "已暂停";
-     UpdateLanguageStatus(resolvedLive.HasTranslation, resolvedLive.HasRomanization, nativeSnap);
-     UpdateSettingsPanel(fresh, track);
-     return;
+   if (wantsNativeFallback) {
+    var native = EnsureNativeLyricsService();
+    if (native != null) {
+     native.SetActive(true);
+     native.SetNeedLiveFallback(true);
+     native.SetPollingPaused(false);
+     var nativeSnap = native.ReadSnapshot();
+     bool snapSupportsRequested = nativeSnap != null &&
+      nativeSnap.Availability == NativeLyricsAvailability.Available &&
+      nativeSnap.Entries.Count > 0 &&
+      native.IsFreshForCurrentTrack(nativeSnap) &&
+      (doc == null || !doc.IsSynchronized ||
+       (displaySettings.ShowTranslation && nativeSnap.HasTranslation) ||
+       (displaySettings.ShowRomanization && (nativeSnap.HasRomanization ||
+        nativeSnap.Entries.Any(e => e != null && !e.IsInstrumental && KoreanRomanizer.ContainsHangul(e.Text)))));
+     if (snapSupportsRequested) {
+      var liveLines = NativeLyricsAligner.ToLiveLines(nativeSnap);
+      var resolvedLive = LyricsTrackResolver.ResolveLines(liveLines, nativeSnap.ActiveIndex, displaySettings.ShowTranslation, displaySettings.ShowRomanization, displaySettings.LineCountMode, displaySettings.BackgroundVocalsEnabled, false);
+      ApplyTrackLayoutMode(resolvedLive.ShowSecondary, resolvedLive.ShowTertiary);
+      displayedLineIndex = nativeSnap.ActiveIndex;
+      current.ClearLineTimeWindow();
+      current.BackgroundVocals = resolvedLive.BackgroundVocals;
+      currentHasDuetAgents = false;
+      current.HorizontalAnchor = LyricsHorizontalAnchor.Center;
+      next.HorizontalAnchor = LyricsHorizontalAnchor.Center;
+      third.HorizontalAnchor = LyricsHorizontalAnchor.Center;
+      current.SetLyricLine(resolvedLive.Primary, null);
+      next.SetLyricLine(resolvedLive.Secondary, null);
+      third.SetLyricLine(resolvedLive.Tertiary, null);
+      UpdateTimerInterval(track.IsPlaying, false);
+      currentSourceText = "Apple Music 原生歌词（实时跟随）";
+      currentStatusText = track.IsPlaying ? "原生同步中" : "已暂停";
+      UpdateLanguageStatus(resolvedLive.HasTranslation, resolvedLive.HasRomanization, nativeSnap);
+      UpdateSettingsPanel(fresh, track);
+      return;
+     }
     }
+   } else if (nativeLyricsInstance != null) {
+    nativeLyricsInstance.SetNeedLiveFallback(false);
    }
    if (doc == null || doc.Lines.Count == 0) {
-    if (nativeLyrics != null) nativeLyrics.SetPollingPaused(false);
+    if (nativeLyricsInstance != null) nativeLyricsInstance.SetPollingPaused(false);
     string noLyricsHeading = string.IsNullOrWhiteSpace(trackDisplay) ? "未找到匹配歌词" : trackDisplay;
     Empty(noLyricsHeading, "暂无匹配歌词", "已连接 Apple Music");
-    if (nativeLyrics != null) UpdateLanguageStatus(false, false, nativeLyrics.ReadSnapshot());
+    if (nativeLyricsInstance != null) UpdateLanguageStatus(false, false, nativeLyricsInstance.ReadSnapshot());
     UpdateSettingsPanel(fresh, track);
     return;
    }
    currentSourceText = doc.Source;
    if (!doc.IsSynchronized) {
-    if (nativeLyrics != null) nativeLyrics.SetPollingPaused(false);
+    if (nativeLyricsInstance != null) nativeLyricsInstance.SetPollingPaused(false);
     sweepSmoother.Reset();
     current.ClearLineTimeWindow();
     displayedLineIndex = -1;
@@ -367,12 +371,12 @@ namespace AMLyrics {
     third.SetLyricLine("", null);
     UpdateTimerInterval(false, false);
     currentStatusText = "仅有非同步歌词";
-    UpdateLanguageStatus(false, false, nativeLyrics == null ? null : nativeLyrics.ReadSnapshot());
+    UpdateLanguageStatus(false, false, nativeLyricsInstance == null ? null : nativeLyricsInstance.ReadSnapshot());
     UpdateSettingsPanel(fresh, track);
     return;
    }
    if (!sample.TimelineReliable) {
-    if (nativeLyrics != null) nativeLyrics.SetPollingPaused(false);
+    if (nativeLyricsInstance != null) nativeLyricsInstance.SetPollingPaused(false);
     sweepSmoother.Reset();
     current.ClearLineTimeWindow();
     ApplyTrackLayoutMode(false); third.SetLyricLine("", null);
@@ -384,12 +388,29 @@ namespace AMLyrics {
    }
    string providerId = string.IsNullOrWhiteSpace(doc.ProviderId) ? "" : doc.ProviderId.Trim().ToLowerInvariant();
    currentProviderId = providerId;
+   bool missingRequestedExtra = (displaySettings.ShowTranslation || displaySettings.ShowRomanization) && !docHasRequestedExtra;
+   bool isAppleCacheOrLocal = providerId == "apple_cache" || providerId == "local" || hasLocalOverride;
+   bool needsNativeFusion = !isAppleCacheOrLocal && enriched == null &&
+    ((displaySettings.ShowTranslation && !cachedDocHasTranslation) ||
+     (displaySettings.ShowRomanization && !cachedDocHasRomanization));
+   bool needsAutoCalibration = !isAppleCacheOrLocal &&
+    !string.Equals(providerId, "amll", StringComparison.Ordinal) &&
+    track.IsPlaying &&
+    !timing.HasExplicitOffset(track.Key, providerId);
+   if (wantsNativeFallback || needsNativeFusion || needsAutoCalibration) {
+    var native = EnsureNativeLyricsService();
+    if (native != null) {
+     native.SetActive(true);
+     native.SetPollingPaused(false);
+    }
+   }
    DateTime utcNow = DateTime.UtcNow;
    double rawClockPosition = (media is TestMediaSource)
     ? PlaybackMath.Position(sample, utcNow)
     : playbackClock.UpdateAndRead(sample, utcNow);
-   NativeLyricsSnapshot currentNativeSnap = nativeLyrics == null ? null : nativeLyrics.ReadSnapshot();
-   if (nativeLyrics != null && !hasLocalOverride && track.IsPlaying && currentNativeSnap != null && nativeLyrics.IsFreshForCurrentTrack(currentNativeSnap)) {
+   var activeNative = nativeLyricsInstance;
+   NativeLyricsSnapshot currentNativeSnap = activeNative == null ? null : activeNative.ReadSnapshot();
+   if (activeNative != null && !hasLocalOverride && track.IsPlaying && currentNativeSnap != null && activeNative.IsFreshForCurrentTrack(currentNativeSnap)) {
     double snapAge = Math.Max(0.0, Math.Min(1.5, (utcNow - currentNativeSnap.CapturedAtUtc).TotalSeconds));
     double rawClockAtSnap = Math.Max(0.0, rawClockPosition - snapAge);
     double rememberedAuto;
@@ -409,15 +430,13 @@ namespace AMLyrics {
      SavePreferences();
     }
    }
-   if (nativeLyrics != null) {
-    bool missingRequestedExtra = (displaySettings.ShowTranslation || displaySettings.ShowRomanization) && !docHasRequestedExtra;
-    bool isAppleCacheOrLocal = providerId == "apple_cache" || providerId == "local" || hasLocalOverride;
+   if (activeNative != null) {
     bool pauseNativePolling = !wantsNativeFallback && isAppleCacheOrLocal && !missingRequestedExtra;
     bool lowIntensityNative = !wantsNativeFallback &&
      (timing.HasExplicitOffset(track.Key, providerId) || timing.HasAutoOffset(track.Key, providerId) || isAppleCacheOrLocal || providerId == "amll") &&
      !missingRequestedExtra;
-    nativeLyrics.SetLowIntensityPolling(lowIntensityNative);
-    nativeLyrics.SetPollingPaused(pauseNativePolling);
+    activeNative.SetLowIntensityPolling(lowIntensityNative);
+    activeNative.SetPollingPaused(pauseNativePolling);
    }
    double offset = timing.Read(track.Key, providerId);
    currentActiveOffset = offset;
@@ -569,8 +588,8 @@ namespace AMLyrics {
    try {
     bool seeded = false;
     settingsPanel.ColorDialogPicker = (owner, initial) => {
-     seeded = owner.Handle != IntPtr.Zero && initial.R == 240 && initial.G == 241 && initial.B == 242;
-     return System.Drawing.Color.FromArgb(18, 52, 86);
+     seeded = owner != IntPtr.Zero && initial.R == 240 && initial.G == 241 && initial.B == 242;
+     return Color.FromRgb(18, 52, 86);
     };
     foregroundPicker.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
     check(seeded && changes == 1 && displaySettings.ForegroundHex == "#A0123456" && displaySettings.StrokeHex == "#123456" &&
@@ -580,20 +599,20 @@ namespace AMLyrics {
     strokePicker.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
     check(changes == 1 && displaySettings.StrokeHex == "#123456" && settingsPanel.IsOpen,
      "Window: cancelling color selection keeps the color and settings panel unchanged");
-    settingsPanel.ColorDialogPicker = (owner, initial) => System.Drawing.Color.FromArgb(171, 205, 239);
+    settingsPanel.ColorDialogPicker = (owner, initial) => Color.FromRgb(171, 205, 239);
     strokePicker.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
     check(changes == 2 && displaySettings.StrokeHex == "#ABCDEF" && displaySettings.ForegroundHex == "#A0123456" &&
      ((SolidColorBrush)current.StrokeBrush).Color == Color.FromRgb(171, 205, 239),
      "Window: stroke picker updates the outline without changing the foreground");
     settingsPanel.ColorDialogPicker = null;
-    settingsPanel.CustomColorDialogPicker = (owner, initial, existing) => Tuple.Create<System.Drawing.Color?, int[]>(null, new[] { 0x00336699 });
+    settingsPanel.CustomColorDialogPicker = (owner, initial, existing) => Tuple.Create<Color?, int[]>(null, new[] { 0x00336699 });
     foregroundPicker.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
     check(changes == 3 && displaySettings.CustomColors.Length == 16 && displaySettings.CustomColors[0] == 0x00336699,
      "Window: adding a custom color updates and saves CustomColors even when the dialog is cancelled");
     int[] receivedExisting = null;
     settingsPanel.CustomColorDialogPicker = (owner, initial, existing) => {
      receivedExisting = existing;
-     return Tuple.Create<System.Drawing.Color?, int[]>(null, existing);
+     return Tuple.Create<Color?, int[]>(null, existing);
     };
     strokePicker.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
     check(receivedExisting != null && receivedExisting.Length == 16 && receivedExisting[0] == 0x00336699 && changes == 3,

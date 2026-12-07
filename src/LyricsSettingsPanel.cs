@@ -13,8 +13,6 @@ using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
-using DrawingColor = System.Drawing.Color;
-using Forms = System.Windows.Forms;
 
 namespace AMLyrics {
  public static class LyricsSettingsPopupPlacement {
@@ -99,11 +97,6 @@ namespace AMLyrics {
    internal Border Card;
    internal TextBlock Title;
    internal Border ActiveDot;
-  }
-
-  sealed class ColorDialogOwner : Forms.IWin32Window {
-   public IntPtr Handle { get; private set; }
-   internal ColorDialogOwner(IntPtr handle) { Handle = handle; }
   }
 
   sealed class SlidingSegmentedGroup {
@@ -313,8 +306,8 @@ namespace AMLyrics {
   bool lastCanSwitchVersion;
 
   internal const double PopupGapDip = 8;
-  internal Func<Forms.IWin32Window, DrawingColor, DrawingColor?> ColorDialogPicker { get; set; }
-  internal Func<Forms.IWin32Window, DrawingColor, int[], Tuple<DrawingColor?, int[]>> CustomColorDialogPicker { get; set; }
+  internal Func<IntPtr, Color, Color?> ColorDialogPicker { get; set; }
+  internal Func<IntPtr, Color, int[], Tuple<Color?, int[]>> CustomColorDialogPicker { get; set; }
   internal int[] CustomColors { get { return LyricsDisplaySettings.NormalizeCustomColors(customColors); } }
 
   public event EventHandler DismissRequested;
@@ -2234,22 +2227,22 @@ namespace AMLyrics {
    if (source == null) source = PresentationSource.FromVisual(this) as HwndSource;
    if (source == null || source.Handle == IntPtr.Zero) return;
 
-   var owner = new ColorDialogOwner(source.Handle);
+   IntPtr ownerHandle = source.Handle;
    Color current = field.Color;
-   var initial = DrawingColor.FromArgb(current.R, current.G, current.B);
+   Color initial = Color.FromRgb(current.R, current.G, current.B);
    colorDialogOpen = true;
    try {
-    DrawingColor? selection = null;
+    Color? selection = null;
     int[] updatedCustom = customColors;
     var customChoose = CustomColorDialogPicker;
     if (customChoose != null) {
-     var resultTuple = customChoose(owner, initial, LyricsDisplaySettings.NormalizeCustomColors(customColors));
+     var resultTuple = customChoose(ownerHandle, initial, LyricsDisplaySettings.NormalizeCustomColors(customColors));
      selection = resultTuple == null ? null : resultTuple.Item1;
      updatedCustom = resultTuple == null ? customColors : resultTuple.Item2;
     } else if (ColorDialogPicker != null) {
-     selection = ColorDialogPicker(owner, initial);
+     selection = ColorDialogPicker(ownerHandle, initial);
     } else {
-     selection = ShowColorDialog(owner, initial, customColors, "选择" + field.Label, out updatedCustom);
+     selection = ShowColorDialog(ownerHandle, initial, customColors, "选择" + field.Label, out updatedCustom);
     }
     int[] normalizedUpdated = LyricsDisplaySettings.NormalizeCustomColors(updatedCustom);
     bool customChanged = !LyricsDisplaySettings.CustomColorsEqual(customColors, normalizedUpdated);
@@ -2272,17 +2265,16 @@ namespace AMLyrics {
    }
   }
 
-  static DrawingColor? ShowColorDialog(Forms.IWin32Window owner, DrawingColor initial, int[] existingCustomColors, string title, out int[] updatedCustomColors) {
+  static Color? ShowColorDialog(IntPtr ownerHandle, Color initial, int[] existingCustomColors, string title, out int[] updatedCustomColors) {
    Color wpfInitial = Color.FromRgb(initial.R, initial.G, initial.B);
    var dialog = new LyricsColorPickerDialog(wpfInitial, existingCustomColors, title);
-   if (owner != null && owner.Handle != IntPtr.Zero) {
-    dialog.SetOwnerAndPosition(owner.Handle);
+   if (ownerHandle != IntPtr.Zero) {
+    dialog.SetOwnerAndPosition(ownerHandle);
    }
    bool? result = dialog.ShowDialog();
    updatedCustomColors = LyricsDisplaySettings.NormalizeCustomColors(dialog.GetUpdatedCustomColors());
    if (result == true) {
-    Color picked = dialog.SelectedColor;
-    return DrawingColor.FromArgb(picked.R, picked.G, picked.B);
+    return dialog.SelectedColor;
    }
    return null;
   }

@@ -32,12 +32,16 @@ namespace AMLyrics {
     UseCookies = false,
     UseDefaultCredentials = false,
     AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
-   }) {
+   }, true) {
   }
 
-  public KugouLyricsProvider(HttpMessageHandler handler) {
+  public KugouLyricsProvider(HttpMessageHandler handler)
+   : this(handler, true) {
+  }
+
+  internal KugouLyricsProvider(HttpMessageHandler handler, bool disposeHandler) {
    ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
-   client = new HttpClient(handler, true) {
+   client = new HttpClient(handler, disposeHandler) {
     Timeout = TimeSpan.FromSeconds(10),
     MaxResponseContentBufferSize = 4 * 1024 * 1024
    };

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using Windows.Foundation;
@@ -7,7 +8,7 @@ using Windows.Media.Control;
 
 namespace AMLyrics {
  /// <summary>
- /// Event-driven WinRT SMTC media source for Apple Music with low-frequency fallback refresh and zero child processes.
+ /// Single-threaded WinRT SMTC media source for Apple Music with serialized polling/commands and zero child processes.
  /// </summary>
  public sealed class NativeSmtcMediaSource : IMediaSource, IMediaSourceLifecycle, IMediaPlaybackController {
   const int CommandDebounceMs = 250;
@@ -123,27 +124,86 @@ namespace AMLyrics {
    }
   }
 
+  static class WinRtAsTaskBridge {
+   static readonly MethodInfo OpenAsTaskMethod = ResolveAsTaskMethod();
+
+   static MethodInfo ResolveAsTaskMethod() {
+    try {
+     MethodInfo[] methods = typeof(WindowsRuntimeSystemExtensions).GetMethods(BindingFlags.Public | BindingFlags.Static);
+     for (int i = 0; i < methods.Length; i++) {
+      MethodInfo m = methods[i];
+      if (!string.Equals(m.Name, "AsTask", StringComparison.Ordinal) || !m.IsGenericMethodDefinition) continue;
+      if (m.GetGenericArguments().Length != 1) continue;
+      ParameterInfo[] ps = m.GetParameters();
+      if (ps.Length != 1) continue;
+      if (ps[0].ParameterType.IsGenericType && ps[0].ParameterType.Name == "IAsyncOperation`1") {
+       return m;
+      }
+     }
+    } catch {
+    }
+    return null;
+   }
+
+   internal static class Cache<T> {
+    static readonly Func<IAsyncOperation<T>, Task<T>> Invoker = BuildInvoker();
+
+    static Func<IAsyncOperation<T>, Task<T>> BuildInvoker() {
+     if (OpenAsTaskMethod == null) return null;
+     try {
+      MethodInfo closed = OpenAsTaskMethod.MakeGenericMethod(typeof(T));
+      return (Func<IAsyncOperation<T>, Task<T>>)Delegate.CreateDelegate(typeof(Func<IAsyncOperation<T>, Task<T>>), closed);
+     } catch {
+      return null;
+     }
+    }
+
+    public static Task<T> AsTask(IAsyncOperation<T> operation) {
+     if (Invoker != null) return Invoker(operation);
+     var tcs = new TaskCompletionSource<T>();
+     operation.Completed = delegate(IAsyncOperation<T> asyncInfo, AsyncStatus asyncStatus) {
+      try {
+       if (asyncStatus == AsyncStatus.Completed) {
+        tcs.TrySetResult(asyncInfo.GetResults());
+       } else if (asyncStatus == AsyncStatus.Canceled) {
+        tcs.TrySetCanceled();
+       } else {
+        Exception err = asyncInfo.ErrorCode;
+        tcs.TrySetException(err ?? new InvalidOperationException("Windows media async operation failed: " + asyncStatus));
+       }
+      } catch (Exception ex) {
+       tcs.TrySetException(ex);
+      }
+     };
+     return tcs.Task;
+    }
+   }
+  }
+
   // Isolates WinRT SMTC types from the outer class so IsSupported() never triggers TypeLoadException.
+  // All WinRT calls (polling + playback commands) are serialized on a single MTA worker thread with no WinRT event subscriptions,
+  // avoiding cross-thread COM/callback reentrancy bugs in Windows.Media.MediaControl.dll.
   sealed class SmtcWorker {
-   const int FallbackIntervalMs = 1000;
+   const int PollIntervalMs = 200;
    const int WinRtAsyncTimeoutMs = 2000;
-   const double MetadataRefreshMs = 2000.0;
-   const int FlagWake = 1;
-   const int FlagPropsDirty = 2;
+   const double MetadataRefreshMs = 500.0;
+
+   sealed class PendingCommand {
+    public readonly string Command;
+    public readonly TaskCompletionSource<bool> Completion = new TaskCompletionSource<bool>();
+
+    public PendingCommand(string command) {
+     Command = command;
+    }
+   }
 
    readonly NativeSmtcMediaSource owner;
-   readonly object sessionGate = new object();
+   readonly object commandGate = new object();
+   readonly Queue<PendingCommand> commandQueue = new Queue<PendingCommand>();
    readonly ManualResetEventSlim wakeEvent = new ManualResetEventSlim(false);
    readonly Thread thread;
 
-   readonly TypedEventHandler<GlobalSystemMediaTransportControlsSessionManager, SessionsChangedEventArgs> sessionsChangedHandler;
-   readonly TypedEventHandler<GlobalSystemMediaTransportControlsSession, MediaPropertiesChangedEventArgs> mediaPropsChangedHandler;
-   readonly TypedEventHandler<GlobalSystemMediaTransportControlsSession, PlaybackInfoChangedEventArgs> playbackInfoChangedHandler;
-   readonly TypedEventHandler<GlobalSystemMediaTransportControlsSession, TimelinePropertiesChangedEventArgs> timelinePropsChangedHandler;
-
    GlobalSystemMediaTransportControlsSessionManager manager;
-   GlobalSystemMediaTransportControlsSession subscribedSession;
-   GlobalSystemMediaTransportControlsSession currentSession;
    GlobalSystemMediaTransportControlsSessionMediaProperties cachedProperties;
    string cachedSource = "";
    string previousTrackSig = "";
@@ -151,15 +211,11 @@ namespace AMLyrics {
    double previousPosition;
    double previousDuration;
 
-   int pendingFlags;
+   int hasActiveSession;
    int stopRequested;
 
    public SmtcWorker(NativeSmtcMediaSource owner) {
     this.owner = owner;
-    sessionsChangedHandler = OnSessionsChanged;
-    mediaPropsChangedHandler = OnMediaPropertiesChanged;
-    playbackInfoChangedHandler = OnPlaybackInfoChanged;
-    timelinePropsChangedHandler = OnTimelinePropertiesChanged;
     thread = new Thread(WorkerLoop) {
      IsBackground = true,
      Name = "AMNativeSmtc"
@@ -173,7 +229,8 @@ namespace AMLyrics {
 
    public void Stop() {
     if (Interlocked.Exchange(ref stopRequested, 1) != 0) return;
-    SignalWake(FlagWake);
+    DrainPendingCommandsAsFailed();
+    SignalWake();
     bool joined = true;
     if (thread.IsAlive && Thread.CurrentThread != thread) {
      joined = thread.Join(2500);
@@ -184,69 +241,57 @@ namespace AMLyrics {
    }
 
    public bool HasSession() {
-    lock (sessionGate) {
-     return currentSession != null;
-    }
+    return Interlocked.CompareExchange(ref hasActiveSession, 0, 0) != 0;
    }
 
    public bool SendCommand(string normalized) {
-    GlobalSystemMediaTransportControlsSession session;
-    lock (sessionGate) {
-     session = currentSession;
+    if (Interlocked.CompareExchange(ref stopRequested, 0, 0) != 0) return false;
+    var pending = new PendingCommand(normalized);
+    lock (commandGate) {
+     if (Interlocked.CompareExchange(ref stopRequested, 0, 0) != 0) return false;
+     commandQueue.Enqueue(pending);
     }
-    if (session == null || Interlocked.CompareExchange(ref stopRequested, 0, 0) != 0) return false;
-
+    SignalWake();
     try {
-     IAsyncOperation<bool> op;
-     if (normalized == "toggle") op = session.TryTogglePlayPauseAsync();
-     else if (normalized == "prev") op = session.TrySkipPreviousAsync();
-     else if (normalized == "next") op = session.TrySkipNextAsync();
-     else return false;
-
-     bool invoked = AwaitWinRt(op, WinRtAsyncTimeoutMs);
-     if (invoked) {
-      SignalWake((normalized == "prev" || normalized == "next") ? (FlagWake | FlagPropsDirty) : FlagWake);
+     if (pending.Completion.Task.Wait(WinRtAsyncTimeoutMs + 500)) {
+      return pending.Completion.Task.Result;
      }
-     return invoked;
     } catch {
-     return false;
     }
+    return false;
    }
 
-   void OnSessionsChanged(GlobalSystemMediaTransportControlsSessionManager sender, SessionsChangedEventArgs args) {
-    if (Interlocked.CompareExchange(ref stopRequested, 0, 0) != 0) return;
-    SignalWake(FlagWake | FlagPropsDirty);
-   }
-
-   void OnMediaPropertiesChanged(GlobalSystemMediaTransportControlsSession sender, MediaPropertiesChangedEventArgs args) {
-    if (Interlocked.CompareExchange(ref stopRequested, 0, 0) != 0) return;
-    SignalWake(FlagWake | FlagPropsDirty);
-   }
-
-   void OnPlaybackInfoChanged(GlobalSystemMediaTransportControlsSession sender, PlaybackInfoChangedEventArgs args) {
-    if (Interlocked.CompareExchange(ref stopRequested, 0, 0) != 0) return;
-    SignalWake(FlagWake);
-   }
-
-   void OnTimelinePropertiesChanged(GlobalSystemMediaTransportControlsSession sender, TimelinePropertiesChangedEventArgs args) {
-    if (Interlocked.CompareExchange(ref stopRequested, 0, 0) != 0) return;
-    SignalWake(FlagWake);
-   }
-
-   void SignalWake(int flag) {
-    AddPendingFlag(flag);
+   void SignalWake() {
     try {
      wakeEvent.Set();
     } catch (ObjectDisposedException) {
     }
    }
 
-   void AddPendingFlag(int flag) {
-    while (true) {
-     int current = Interlocked.CompareExchange(ref pendingFlags, 0, 0);
-     int updated = current | flag;
-     if (updated == current) return;
-     if (Interlocked.CompareExchange(ref pendingFlags, updated, current) == current) return;
+   void DrainPendingCommandsAsFailed() {
+    List<PendingCommand> drained = null;
+    lock (commandGate) {
+     if (commandQueue.Count > 0) {
+      drained = new List<PendingCommand>(commandQueue.Count);
+      while (commandQueue.Count > 0) drained.Add(commandQueue.Dequeue());
+     }
+    }
+    if (drained != null) {
+     for (int i = 0; i < drained.Count; i++) {
+      drained[i].Completion.TrySetResult(false);
+     }
+    }
+   }
+
+   bool HasPendingCommands() {
+    lock (commandGate) {
+     return commandQueue.Count > 0;
+    }
+   }
+
+   PendingCommand TryDequeueCommand() {
+    lock (commandGate) {
+     return commandQueue.Count > 0 ? commandQueue.Dequeue() : null;
     }
    }
 
@@ -254,45 +299,45 @@ namespace AMLyrics {
     try {
      while (Interlocked.CompareExchange(ref stopRequested, 0, 0) == 0) {
       wakeEvent.Reset();
-      int flags = Interlocked.Exchange(ref pendingFlags, 0);
-      RefreshOnce(flags);
+      RefreshOnce();
 
       if (Interlocked.CompareExchange(ref stopRequested, 0, 0) != 0) break;
-      if (Interlocked.CompareExchange(ref pendingFlags, 0, 0) != 0) continue;
+      if (HasPendingCommands()) continue;
 
       try {
-       wakeEvent.Wait(FallbackIntervalMs);
+       wakeEvent.Wait(PollIntervalMs);
       } catch (ObjectDisposedException) {
        break;
       }
      }
     } finally {
-     DetachSession();
-     DetachManager();
+     Interlocked.Exchange(ref hasActiveSession, 0);
+     DrainPendingCommandsAsFailed();
+     manager = null;
+     ClearCachedTrackState();
     }
    }
 
-   void RefreshOnce(int flags) {
+   void RefreshOnce() {
     if (Interlocked.CompareExchange(ref stopRequested, 0, 0) != 0) return;
 
     try {
      if (manager == null) {
       var requested = AwaitWinRt(GlobalSystemMediaTransportControlsSessionManager.RequestAsync(), WinRtAsyncTimeoutMs);
       if (requested == null) {
+       Interlocked.Exchange(ref hasActiveSession, 0);
+       DrainPendingCommandsAsFailed();
        owner.Publish(this, new MediaSample { Status = "Error", Message = "无法获取系统媒体会话管理器。" });
        return;
       }
       manager = requested;
-      try {
-       manager.SessionsChanged += sessionsChangedHandler;
-      } catch {
-      }
      }
 
      IReadOnlyList<GlobalSystemMediaTransportControlsSession> sessions = manager.GetSessions();
      GlobalSystemMediaTransportControlsSession session = SelectAppleMusicSession(sessions);
      if (session == null) {
-      DetachSession();
+      Interlocked.Exchange(ref hasActiveSession, 0);
+      DrainPendingCommandsAsFailed();
       ClearCachedTrackState();
       owner.Publish(this, new MediaSample {
        Status = "Waiting",
@@ -304,30 +349,54 @@ namespace AMLyrics {
       return;
      }
 
-     bool sessionChanged = !object.Equals(subscribedSession, session);
-     if (sessionChanged) {
-      AttachSession(session);
-      cachedProperties = null;
+     Interlocked.Exchange(ref hasActiveSession, 1);
+
+     bool forceMetadata = false;
+     int drainedCommands = 0;
+     while (drainedCommands < 8 && Interlocked.CompareExchange(ref stopRequested, 0, 0) == 0) {
+      PendingCommand pending = TryDequeueCommand();
+      if (pending == null) break;
+      drainedCommands++;
+      bool invoked = InvokeSessionCommand(session, pending.Command);
+      pending.Completion.TrySetResult(invoked);
+      if (invoked && (pending.Command == "prev" || pending.Command == "next")) {
+       cachedProperties = null;
+       forceMetadata = true;
+      }
      }
 
      MediaSample sample;
      try {
-      sample = ReadSessionSample(session, (flags & FlagPropsDirty) != 0 || sessionChanged);
+      sample = ReadSessionSample(session, forceMetadata);
      } catch (Exception ex) {
-      // If the selected session just exited mid-read, re-check manager sessions before surfacing an error.
       if (TryRecoverFromSessionReadFailure(session)) return;
       throw new InvalidOperationException(ex.Message, ex);
      }
 
      owner.Publish(this, sample);
     } catch (Exception ex) {
-     DetachSession();
-     DetachManager();
+     Interlocked.Exchange(ref hasActiveSession, 0);
+     DrainPendingCommandsAsFailed();
+     manager = null;
      ClearCachedTrackState();
      owner.Publish(this, new MediaSample {
       Status = "Error",
       Message = ex.Message
      });
+    }
+   }
+
+   bool InvokeSessionCommand(GlobalSystemMediaTransportControlsSession session, string normalized) {
+    if (session == null || Interlocked.CompareExchange(ref stopRequested, 0, 0) != 0) return false;
+    try {
+     IAsyncOperation<bool> op;
+     if (normalized == "toggle") op = session.TryTogglePlayPauseAsync();
+     else if (normalized == "prev") op = session.TrySkipPreviousAsync();
+     else if (normalized == "next") op = session.TrySkipNextAsync();
+     else return false;
+     return AwaitWinRt(op, WinRtAsyncTimeoutMs);
+    } catch {
+     return false;
     }
    }
 
@@ -337,7 +406,7 @@ namespace AMLyrics {
      IReadOnlyList<GlobalSystemMediaTransportControlsSession> sessions = manager.GetSessions();
      GlobalSystemMediaTransportControlsSession nextSession = SelectAppleMusicSession(sessions);
      if (nextSession == null) {
-      DetachSession();
+      Interlocked.Exchange(ref hasActiveSession, 0);
       ClearCachedTrackState();
       owner.Publish(this, new MediaSample {
        Status = "Waiting",
@@ -349,7 +418,6 @@ namespace AMLyrics {
       return true;
      }
      if (!object.Equals(nextSession, failedSession)) {
-      AttachSession(nextSession);
       cachedProperties = null;
       owner.Publish(this, ReadSessionSample(nextSession, true));
       return true;
@@ -486,63 +554,14 @@ namespace AMLyrics {
     return Math.Max(0.0, Math.Min(duration, position));
    }
 
-   // Uses WinRT IAsyncOperation.Completed instead of .AsTask() because csc.exe compiles against Windows.Foundation.winmd without SDK Windows.winmd.
    static T AwaitWinRt<T>(IAsyncOperation<T> operation, int timeoutMs) {
     if (operation == null) throw new ArgumentNullException("operation");
-    var tcs = new TaskCompletionSource<T>();
-    operation.Completed = delegate(IAsyncOperation<T> asyncInfo, AsyncStatus asyncStatus) {
-     try {
-      if (asyncStatus == AsyncStatus.Completed) {
-       tcs.TrySetResult(asyncInfo.GetResults());
-      } else if (asyncStatus == AsyncStatus.Canceled) {
-       tcs.TrySetCanceled();
-      } else {
-       Exception err = asyncInfo.ErrorCode;
-       tcs.TrySetException(err ?? new InvalidOperationException("Windows media async operation failed: " + asyncStatus));
-      }
-     } catch (Exception ex) {
-      tcs.TrySetException(ex);
-     }
-    };
-    if (!tcs.Task.Wait(timeoutMs)) {
+    Task<T> task = WinRtAsTaskBridge.Cache<T>.AsTask(operation);
+    if (!task.Wait(timeoutMs)) {
      try { operation.Cancel(); } catch {}
      throw new TimeoutException("Windows media request timed out.");
     }
-    return tcs.Task.GetAwaiter().GetResult();
-   }
-
-   void AttachSession(GlobalSystemMediaTransportControlsSession session) {
-    DetachSession();
-    subscribedSession = session;
-    lock (sessionGate) {
-     currentSession = session;
-    }
-    if (session != null) {
-     try { session.MediaPropertiesChanged += mediaPropsChangedHandler; } catch {}
-     try { session.PlaybackInfoChanged += playbackInfoChangedHandler; } catch {}
-     try { session.TimelinePropertiesChanged += timelinePropsChangedHandler; } catch {}
-    }
-   }
-
-   void DetachSession() {
-    GlobalSystemMediaTransportControlsSession session = subscribedSession;
-    subscribedSession = null;
-    lock (sessionGate) {
-     currentSession = null;
-    }
-    if (session != null) {
-     try { session.MediaPropertiesChanged -= mediaPropsChangedHandler; } catch {}
-     try { session.PlaybackInfoChanged -= playbackInfoChangedHandler; } catch {}
-     try { session.TimelinePropertiesChanged -= timelinePropsChangedHandler; } catch {}
-    }
-   }
-
-   void DetachManager() {
-    GlobalSystemMediaTransportControlsSessionManager current = manager;
-    manager = null;
-    if (current != null) {
-     try { current.SessionsChanged -= sessionsChangedHandler; } catch {}
-    }
+    return task.GetAwaiter().GetResult();
    }
 
    void ClearCachedTrackState() {

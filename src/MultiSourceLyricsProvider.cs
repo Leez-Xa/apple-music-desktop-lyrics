@@ -29,17 +29,17 @@ namespace AMLyrics {
  }
 
  public static class OnlineMatchScorer {
-  static readonly Regex TrailingParenRegex = new Regex(@"\s*[（(\[【][^()（）\[\]【】]{1,50}[)）\]】]\s*$", RegexOptions.Compiled);
+  static readonly Regex TrailingParenRegex = new Regex(@"\s*[（(\[【][^()（）\[\]【】]{1,50}[)）\]】]\s*$");
   static readonly Regex TrailingDashSuffixRegex = new Regex(
    @"\s*[-–—]\s*(?:Single|EP|Radio\s+Edit|Explicit|Clean|Deluxe(?:\s+Edition)?|Bonus\s+Track(?:\s+Version)?|Remaster(?:ed)?(?:\s+\d{4})?|\d{4}\s+Remaster(?:ed)?|Original(?:\s+Mix|\s+Version)?|From\s+.+)$",
-   RegexOptions.IgnoreCase | RegexOptions.Compiled);
-  static readonly Regex LiveTagRegex = new Regex(@"(?:\blive\b|\bunplugged\b|现场|演唱會|演唱会)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-  static readonly Regex RemixTagRegex = new Regex(@"(?:\bremix\b|\bdj\s*(?:ver|version|edit|mix)?\b|dj版|电音版)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-  static readonly Regex InstrumentalTagRegex = new Regex(@"(?:\binstrumental\b|\bkaraoke\b|\boff\s*vocal\b|伴奏|纯音乐|純音樂)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-  static readonly Regex AcousticTagRegex = new Regex(@"(?:\bacoustic\b|木吉他版)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+   RegexOptions.IgnoreCase);
+  static readonly Regex LiveTagRegex = new Regex(@"(?:\blive\b|\bunplugged\b|现场|演唱會|演唱会)", RegexOptions.IgnoreCase);
+  static readonly Regex RemixTagRegex = new Regex(@"(?:\bremix\b|\bdj\s*(?:ver|version|edit|mix)?\b|dj版|电音版)", RegexOptions.IgnoreCase);
+  static readonly Regex InstrumentalTagRegex = new Regex(@"(?:\binstrumental\b|\bkaraoke\b|\boff\s*vocal\b|伴奏|纯音乐|純音樂)", RegexOptions.IgnoreCase);
+  static readonly Regex AcousticTagRegex = new Regex(@"(?:\bacoustic\b|木吉他版)", RegexOptions.IgnoreCase);
   static readonly Regex ArtistSplitRegex = new Regex(
    @"(?:\s*(?:&|＆|,|，|/|、|;|；|×)\s*|\s+(?:feat\.?|ft\.?|featuring|with|x)\s+)",
-   RegexOptions.IgnoreCase | RegexOptions.Compiled);
+   RegexOptions.IgnoreCase);
 
   public static string StripTrailingParenthetical(string value) {
    if (string.IsNullOrWhiteSpace(value)) return "";
@@ -414,12 +414,16 @@ namespace AMLyrics {
     UseCookies = false,
     UseDefaultCredentials = false,
     AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
-   }) {
+   }, true) {
   }
 
-  public QqMusicLyricsProvider(HttpMessageHandler handler) {
+  public QqMusicLyricsProvider(HttpMessageHandler handler)
+   : this(handler, true) {
+  }
+
+  internal QqMusicLyricsProvider(HttpMessageHandler handler, bool disposeHandler) {
    ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
-   client = new HttpClient(handler, true) {
+   client = new HttpClient(handler, disposeHandler) {
     Timeout = TimeSpan.FromSeconds(10),
     MaxResponseContentBufferSize = 4 * 1024 * 1024
    };
@@ -798,12 +802,16 @@ namespace AMLyrics {
     UseCookies = false,
     UseDefaultCredentials = false,
     AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
-   }) {
+   }, true) {
   }
 
-  public NetEaseLyricsProvider(HttpMessageHandler handler) {
+  public NetEaseLyricsProvider(HttpMessageHandler handler)
+   : this(handler, true) {
+  }
+
+  internal NetEaseLyricsProvider(HttpMessageHandler handler, bool disposeHandler) {
    ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
-   client = new HttpClient(handler, true) {
+   client = new HttpClient(handler, disposeHandler) {
     Timeout = TimeSpan.FromSeconds(10),
     MaxResponseContentBufferSize = 4 * 1024 * 1024
    };
@@ -1052,7 +1060,13 @@ namespace AMLyrics {
 
   const int MaxCacheEntries = 24;
 
+  readonly object sourcesGate = new object();
   readonly List<IOnlineLyricsSource> sources;
+  readonly bool useLazyDefaultSources;
+  bool defaultSourcesInitialized;
+  bool disposed;
+  HttpClientHandler sharedHttpHandler;
+  LrclibLyricsProvider lazyLrclibProvider;
   readonly TimeSpan perSourceTimeout;
   readonly bool enableFastFirst;
   readonly AppleMusicCacheLyricsProvider appleCacheProvider;
@@ -1102,30 +1116,81 @@ namespace AMLyrics {
 
   public LrclibLyricsProvider LrclibProvider {
    get {
+    lock (sourcesGate) {
+     for (int i = 0; i < sources.Count; i++) {
+      var adapter = sources[i] as LrclibOnlineSourceAdapter;
+      if (adapter != null) return adapter.Provider;
+     }
+     if (useLazyDefaultSources && !disposed) {
+      if (lazyLrclibProvider == null) {
+       lazyLrclibProvider = new LrclibLyricsProvider(EnsureSharedHttpHandler, false);
+      }
+      return lazyLrclibProvider;
+     }
+     return null;
+    }
+   }
+  }
+
+  LrclibLyricsProvider GetExistingLrclibProvider() {
+   lock (sourcesGate) {
     for (int i = 0; i < sources.Count; i++) {
      var adapter = sources[i] as LrclibOnlineSourceAdapter;
      if (adapter != null) return adapter.Provider;
     }
-    return null;
+    return lazyLrclibProvider;
+   }
+  }
+
+  bool HasPotentialOnlineSources {
+   get {
+    lock (sourcesGate) {
+     return sources.Count > 0 || (useLazyDefaultSources && !disposed);
+    }
+   }
+  }
+
+  HttpMessageHandler EnsureSharedHttpHandler() {
+   lock (sourcesGate) {
+    if (disposed) throw new ObjectDisposedException("MultiSourceLyricsProvider");
+    if (sharedHttpHandler == null) {
+     sharedHttpHandler = new HttpClientHandler {
+      AllowAutoRedirect = true,
+      UseCookies = false,
+      UseDefaultCredentials = false,
+      AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
+     };
+    }
+    return sharedHttpHandler;
+   }
+  }
+
+  List<IOnlineLyricsSource> EnsureSourcesInitialized() {
+   lock (sourcesGate) {
+    if (useLazyDefaultSources && !defaultSourcesInitialized && !disposed) {
+     HttpMessageHandler handler = EnsureSharedHttpHandler();
+     LrclibLyricsProvider lrclib = lazyLrclibProvider;
+     if (lrclib == null) {
+      lrclib = new LrclibLyricsProvider(EnsureSharedHttpHandler, false);
+      lazyLrclibProvider = lrclib;
+     }
+     sources.Add(new AmllTtmlLyricsProvider(handler, false, null, null));
+     sources.Add(new KugouLyricsProvider(handler, false));
+     sources.Add(new QqMusicLyricsProvider(handler, false));
+     sources.Add(new NetEaseLyricsProvider(handler, false));
+     sources.Add(new LrclibOnlineSourceAdapter(lrclib, true));
+     defaultSourcesInitialized = true;
+    }
+    return new List<IOnlineLyricsSource>(sources);
    }
   }
 
   public MultiSourceLyricsProvider()
-   : this(CreateDefaultSources(), TimeSpan.FromSeconds(4.5), true, new AppleMusicCacheLyricsProvider(), true) {
-  }
-
-  static IOnlineLyricsSource[] CreateDefaultSources() {
-   return new IOnlineLyricsSource[] {
-    new AmllTtmlLyricsProvider(),
-    new KugouLyricsProvider(),
-    new QqMusicLyricsProvider(),
-    new NetEaseLyricsProvider(),
-    new LrclibOnlineSourceAdapter()
-   };
+   : this(null, true, TimeSpan.FromSeconds(4.5), true, new AppleMusicCacheLyricsProvider(), true) {
   }
 
   public MultiSourceLyricsProvider(IEnumerable<IOnlineLyricsSource> sources, TimeSpan? perSourceTimeout = null)
-   : this(sources, perSourceTimeout, false, null, false) {
+   : this(sources, false, perSourceTimeout, false, null, false) {
   }
 
   public MultiSourceLyricsProvider(
@@ -1133,22 +1198,25 @@ namespace AMLyrics {
    TimeSpan? perSourceTimeout,
    AppleMusicCacheLyricsProvider appleCacheProvider,
    bool enableFastFirst = false)
-   : this(sources, perSourceTimeout, enableFastFirst, appleCacheProvider, false) {
+   : this(sources, false, perSourceTimeout, enableFastFirst, appleCacheProvider, false) {
   }
 
   internal MultiSourceLyricsProvider(IEnumerable<IOnlineLyricsSource> sources, TimeSpan? perSourceTimeout, bool enableFastFirst)
-   : this(sources, perSourceTimeout, enableFastFirst, null, false) {
+   : this(sources, false, perSourceTimeout, enableFastFirst, null, false) {
   }
 
   MultiSourceLyricsProvider(
    IEnumerable<IOnlineLyricsSource> sources,
+   bool useLazyDefaultSources,
    TimeSpan? perSourceTimeout,
    bool enableFastFirst,
    AppleMusicCacheLyricsProvider appleCacheProvider,
    bool ownsAppleCacheProvider) {
 
    this.sources = new List<IOnlineLyricsSource>();
-   if (sources != null) {
+   this.useLazyDefaultSources = useLazyDefaultSources;
+   this.defaultSourcesInitialized = !useLazyDefaultSources;
+   if (!useLazyDefaultSources && sources != null) {
     foreach (IOnlineLyricsSource src in sources) {
      if (src != null) this.sources.Add(src);
     }
@@ -1407,7 +1475,7 @@ namespace AMLyrics {
     preferredSources.TryGetValue(track.Key, out preferredProviderId);
    }
 
-   var completedResults = new List<SourceCandidate>(sources.Count + 1);
+   var completedResults = new List<SourceCandidate>(6);
 
    // Priority 0: synchronous (<15ms) Apple Music native cache check before online race.
    if (appleCacheProvider != null) {
@@ -1431,7 +1499,7 @@ namespace AMLyrics {
        Expires = DateTime.UtcNow.AddMinutes(720),
        Candidates = immediateFormatted,
        SelectedIndex = 0,
-       HasSearchedAll = sources.Count == 0
+       HasSearchedAll = !HasPotentialOnlineSources
       };
       lock (gate) {
        PutCacheLocked(key, immediateEntry);
@@ -1442,9 +1510,10 @@ namespace AMLyrics {
     }
    }
 
-   var tasks = new List<Task<List<SourceCandidate>>>(sources.Count);
-   for (int i = 0; i < sources.Count; i++) {
-    tasks.Add(FetchSourceCandidatesIsolatedAsync(sources[i], track, cancellationToken));
+   List<IOnlineLyricsSource> activeSources = EnsureSourcesInitialized();
+   var tasks = new List<Task<List<SourceCandidate>>>(activeSources.Count);
+   for (int i = 0; i < activeSources.Count; i++) {
+    tasks.Add(FetchSourceCandidatesIsolatedAsync(activeSources[i], track, cancellationToken));
    }
 
    var pending = new List<Task<List<SourceCandidate>>>(tasks);
@@ -1711,9 +1780,10 @@ namespace AMLyrics {
    List<SourceCandidate> existingSnapshot = null;
    string currentProviderId = "";
    int currentRecordId = 0;
+   bool hasOnlineSources = HasPotentialOnlineSources;
    lock (gate) {
     CachedEntry item;
-    if (cache.TryGetValue(key, out item) && item.Expires > DateTime.UtcNow && !item.HasSearchedAll && sources.Count > 0) {
+    if (cache.TryGetValue(key, out item) && item.Expires > DateTime.UtcNow && !item.HasSearchedAll && hasOnlineSources) {
      entryToExpand = item;
      existingSnapshot = item.Candidates != null ? new List<SourceCandidate>(item.Candidates) : new List<SourceCandidate>();
      if (item.Candidates != null && item.Candidates.Count > 0) {
@@ -1728,14 +1798,15 @@ namespace AMLyrics {
    }
 
    if (entryToExpand != null) {
-    var expandTasks = new List<Task<List<SourceCandidate>>>(sources.Count);
-    for (int i = 0; i < sources.Count; i++) {
-     expandTasks.Add(FetchSourceCandidatesIsolatedAsync(sources[i], track, cancellationToken));
+    List<IOnlineLyricsSource> activeSources = EnsureSourcesInitialized();
+    var expandTasks = new List<Task<List<SourceCandidate>>>(activeSources.Count);
+    for (int i = 0; i < activeSources.Count; i++) {
+     expandTasks.Add(FetchSourceCandidatesIsolatedAsync(activeSources[i], track, cancellationToken));
     }
     List<SourceCandidate>[] fetchedBatches = await Task.WhenAll(expandTasks).ConfigureAwait(false);
     cancellationToken.ThrowIfCancellationRequested();
 
-    var merged = new List<SourceCandidate>(existingSnapshot.Count + sources.Count);
+    var merged = new List<SourceCandidate>(existingSnapshot.Count + activeSources.Count);
     for (int i = 0; i < existingSnapshot.Count; i++) {
      SourceCandidate sc = existingSnapshot[i];
      if (sc != null && sc.Document != null && sc.Document.Lines != null && sc.Document.Lines.Count > 0) {
@@ -1803,7 +1874,7 @@ namespace AMLyrics {
    if (track == null) return;
    string key = BuildCacheKey(track, track.DurationSeconds);
    lock (gate) RemoveCacheLocked(key);
-   LrclibLyricsProvider lrclib = LrclibProvider;
+   LrclibLyricsProvider lrclib = GetExistingLrclibProvider();
    if (lrclib != null) lrclib.Invalidate(track);
   }
 
@@ -1820,9 +1891,35 @@ namespace AMLyrics {
      }
     }
    }
-   for (int i = 0; i < sources.Count; i++) {
+   List<IOnlineLyricsSource> sourcesToDispose;
+   LrclibLyricsProvider orphanLrclib = null;
+   HttpClientHandler handlerToDispose = null;
+   lock (sourcesGate) {
+    disposed = true;
+    sourcesToDispose = new List<IOnlineLyricsSource>(sources);
+    sources.Clear();
+    if (!defaultSourcesInitialized) {
+     orphanLrclib = lazyLrclibProvider;
+    }
+    lazyLrclibProvider = null;
+    handlerToDispose = sharedHttpHandler;
+    sharedHttpHandler = null;
+   }
+   for (int i = 0; i < sourcesToDispose.Count; i++) {
     try {
-     sources[i].Dispose();
+     sourcesToDispose[i].Dispose();
+    } catch (Exception) {
+    }
+   }
+   if (orphanLrclib != null) {
+    try {
+     orphanLrclib.Dispose();
+    } catch (Exception) {
+    }
+   }
+   if (handlerToDispose != null) {
+    try {
+     handlerToDispose.Dispose();
     } catch (Exception) {
     }
    }
