@@ -7,8 +7,10 @@ using System.Text;
 using System.Web.Script.Serialization;
 
 namespace AMLyrics {
- public sealed class WindowsMediaSource : IMediaSource, IMediaSourceLifecycle {
+ public sealed class WindowsMediaSource : IMediaSource, IMediaSourceLifecycle, IMediaPlaybackController {
   readonly object gate = new object();
+  readonly object serializerGate = new object();
+  readonly JavaScriptSerializer serializer = new JavaScriptSerializer();
   readonly string script;
   readonly ProcessJobGuard jobGuard = new ProcessJobGuard();
   Process worker;
@@ -91,7 +93,10 @@ namespace AMLyrics {
   static bool Flag(Dictionary<string, object> data, string key) { return Text(data,key).Equals("True", StringComparison.OrdinalIgnoreCase); }
   void Accept(Process process, string json) {
    try {
-    var data = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
+    Dictionary<string, object> data;
+    lock (serializerGate) {
+     data = serializer.Deserialize<Dictionary<string, object>>(json);
+    }
     var sample = new MediaSample { Status = Text(data,"Status"), Message = Text(data,"Message"), TimelineReliable = Flag(data,"TimelineReliable") };
     if (sample.Status == "Connected") {
      DateTime captured;

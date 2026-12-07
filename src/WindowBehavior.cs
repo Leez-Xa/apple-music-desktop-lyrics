@@ -19,11 +19,11 @@ namespace AMLyrics {
    importing = true;
    try {
     bool? dialogResult;
-    settingsPanel.SuppressDeactivateDismiss = true;
+    if (settingsPanelInstance != null) settingsPanelInstance.SuppressDeactivateDismiss = true;
     try {
      dialogResult = dialog.ShowDialog(this);
     } finally {
-     settingsPanel.SuppressDeactivateDismiss = false;
+     if (settingsPanelInstance != null) settingsPanelInstance.SuppressDeactivateDismiss = false;
     }
     if (dialogResult != true) return;
     var document = await LocalLyricsProvider.ReadFileAsync(dialog.FileName, CancellationToken.None);
@@ -141,7 +141,9 @@ namespace AMLyrics {
    lastTrackIsPlaying = isPlaying;
    bool shouldHighRefresh = IsVisible && !closing && isPlaying && hasWordTiming;
    SetHighRefreshRendering(shouldHighRefresh);
-   TimeSpan desired = TimeSpan.FromMilliseconds(50);
+   TimeSpan desired = (IsVisible && isPlaying)
+    ? TimeSpan.FromMilliseconds(50)
+    : TimeSpan.FromMilliseconds(300);
    if (timer.Interval != desired) {
     timer.Interval = desired;
    }
@@ -149,6 +151,11 @@ namespace AMLyrics {
   void Empty(string heading, string detail, string state) {
    displayedLineIndex = -1;
    currentActiveDoc = null;
+   cachedDocExtraTrackKey = "";
+   cachedDocExtraDoc = null;
+   cachedDocExtraLineCount = -1;
+   cachedDocHasTranslation = false;
+   cachedDocHasRomanization = false;
    current.ClearLineTimeWindow();
    ResetLineSwitchAnimation();
    current.BackgroundVocals = "";
@@ -177,7 +184,9 @@ namespace AMLyrics {
     currentLanguageStatus = "当前歌曲暂无可用的翻译或音译（可在 Apple Music 展开歌词或导入多语 LRC）";
    }
   }
-  void UpdateSettingsPanel(bool fresh, TrackSnapshot track) {
+  void UpdateSettingsPanel(bool fresh, TrackSnapshot track, bool forceSync = false) {
+   if (!forceSync && !IsSettingsPanelOpen) return;
+   var panel = EnsureSettingsPanel();
    var state = lyrics.Read();
    string detail = string.IsNullOrWhiteSpace(currentDetailNotice) ? currentStatusText : currentDetailNotice;
    if (!string.IsNullOrWhiteSpace(hotkeyNotice)) detail = hotkeyNotice + (string.IsNullOrWhiteSpace(detail) ? string.Empty : "；" + detail);
@@ -200,8 +209,8 @@ namespace AMLyrics {
    } else if (switchingVersion) {
     switchVersionLabel = "切换中...";
    }
-   settingsPanel.SetDuetTrackActive(currentHasDuetAgents);
-   settingsPanel.Apply(displaySettings, currentSourceText, detail, timingSummary,
+   panel.SetDuetTrackActive(currentHasDuetAgents);
+   panel.Apply(displaySettings, currentSourceText, detail, timingSummary,
     fresh && track != null && !state.Loading,
     !importing && fresh && track != null,
     fresh && track != null && state.Document != null && state.Document.IsSynchronized,
@@ -222,7 +231,7 @@ namespace AMLyrics {
     ResetLineSwitchAnimation();
     lastAnimatedTrackKey = "";
     lastAnimatedLineText = "";
-    if (nativeLyrics != null) nativeLyrics.SetLowIntensityPolling(false);
+    if (nativeLyrics != null) { nativeLyrics.SetLowIntensityPolling(false); nativeLyrics.SetPollingPaused(false); }
     SetNativeCacheWatching(false);
     overlayChrome.SetPlaybackControlState(false, false, false, false, false);
     if (!(smokeMode && media is TestMediaSource)) UpdateAutoFadeState(DateTime.UtcNow, false, false);
@@ -261,14 +270,14 @@ namespace AMLyrics {
    }
    string trackDisplay = LyricsTrackResolver.FormatTrackDisplay(track.Title, track.Artist);
    if (state.Loading) {
-    if (nativeLyrics != null) nativeLyrics.SetNeedLiveFallback(false);
+    if (nativeLyrics != null) { nativeLyrics.SetNeedLiveFallback(false); nativeLyrics.SetPollingPaused(false); }
     string loadingHeading = string.IsNullOrWhiteSpace(trackDisplay) ? "正在自动获取歌词" : trackDisplay;
     Empty(loadingHeading, "", "自动匹配中");
     UpdateSettingsPanel(fresh, track);
     return;
    }
-   if (state.Error.Length > 0) { Empty("暂时无法获取歌词", state.Error + " 可点击重试。", "稍后自动重试"); currentDetailNotice = state.Error; UpdateSettingsPanel(fresh, track); return; }
-   if (notice.Length > 0 && noticeKey == track.Key) { Empty("歌词导入未完成", notice, "请重试导入"); UpdateSettingsPanel(fresh, track); return; }
+   if (state.Error.Length > 0) { if (nativeLyrics != null) nativeLyrics.SetPollingPaused(false); Empty("暂时无法获取歌词", state.Error + " 可点击重试。", "稍后自动重试"); currentDetailNotice = state.Error; UpdateSettingsPanel(fresh, track); return; }
+   if (notice.Length > 0 && noticeKey == track.Key) { if (nativeLyrics != null) nativeLyrics.SetPollingPaused(false); Empty("歌词导入未完成", notice, "请重试导入"); UpdateSettingsPanel(fresh, track); return; }
    var doc = state.Document;
    bool hasLocalOverride = doc != null && !string.IsNullOrEmpty(doc.Source) && doc.Source.StartsWith("本地", StringComparison.Ordinal);
    LyricDocument enriched = null;
@@ -277,15 +286,27 @@ namespace AMLyrics {
     if (enriched != null) doc = enriched;
    }
    bool docHasRequestedExtra = false;
-   if (doc != null && doc.Lines.Count > 0) {
-    var probeTracks = LyricsTrackResolver.Resolve(doc, 0, displaySettings.ShowTranslation, displaySettings.ShowRomanization);
+   if (doc != null && doc.Lines != null && doc.Lines.Count > 0) {
+    if (!string.Equals(cachedDocExtraTrackKey, track.Key, StringComparison.Ordinal) ||
+        !ReferenceEquals(cachedDocExtraDoc, doc) ||
+        cachedDocExtraLineCount != doc.Lines.Count) {
+     var probeTracks = LyricsTrackResolver.Resolve(doc, 0, displaySettings.ShowTranslation, displaySettings.ShowRomanization);
+     cachedDocExtraTrackKey = track.Key;
+     cachedDocExtraDoc = doc;
+     cachedDocExtraLineCount = doc.Lines.Count;
+     cachedDocHasTranslation = probeTracks.HasTranslation;
+     cachedDocHasRomanization = probeTracks.HasRomanization;
+    }
     docHasRequestedExtra =
-     (displaySettings.ShowTranslation && probeTracks.HasTranslation) ||
-     (displaySettings.ShowRomanization && probeTracks.HasRomanization);
+     (displaySettings.ShowTranslation && cachedDocHasTranslation) ||
+     (displaySettings.ShowRomanization && cachedDocHasRomanization);
    }
    bool wantsNativeFallback = !hasLocalOverride && (doc == null || !doc.IsSynchronized ||
     (enriched == null && (displaySettings.ShowTranslation || displaySettings.ShowRomanization) && !docHasRequestedExtra));
-   if (nativeLyrics != null) nativeLyrics.SetNeedLiveFallback(wantsNativeFallback);
+   if (nativeLyrics != null) {
+    nativeLyrics.SetNeedLiveFallback(wantsNativeFallback);
+    if (wantsNativeFallback) nativeLyrics.SetPollingPaused(false);
+   }
    if (wantsNativeFallback && nativeLyrics != null) {
     var nativeSnap = nativeLyrics.ReadSnapshot();
     bool snapSupportsRequested = nativeSnap != null &&
@@ -319,6 +340,7 @@ namespace AMLyrics {
     }
    }
    if (doc == null || doc.Lines.Count == 0) {
+    if (nativeLyrics != null) nativeLyrics.SetPollingPaused(false);
     string noLyricsHeading = string.IsNullOrWhiteSpace(trackDisplay) ? "未找到匹配歌词" : trackDisplay;
     Empty(noLyricsHeading, "暂无匹配歌词", "已连接 Apple Music");
     if (nativeLyrics != null) UpdateLanguageStatus(false, false, nativeLyrics.ReadSnapshot());
@@ -327,6 +349,7 @@ namespace AMLyrics {
    }
    currentSourceText = doc.Source;
    if (!doc.IsSynchronized) {
+    if (nativeLyrics != null) nativeLyrics.SetPollingPaused(false);
     sweepSmoother.Reset();
     current.ClearLineTimeWindow();
     displayedLineIndex = -1;
@@ -349,6 +372,7 @@ namespace AMLyrics {
     return;
    }
    if (!sample.TimelineReliable) {
+    if (nativeLyrics != null) nativeLyrics.SetPollingPaused(false);
     sweepSmoother.Reset();
     current.ClearLineTimeWindow();
     ApplyTrackLayoutMode(false); third.SetLyricLine("", null);
@@ -386,10 +410,14 @@ namespace AMLyrics {
     }
    }
    if (nativeLyrics != null) {
+    bool missingRequestedExtra = (displaySettings.ShowTranslation || displaySettings.ShowRomanization) && !docHasRequestedExtra;
+    bool isAppleCacheOrLocal = providerId == "apple_cache" || providerId == "local" || hasLocalOverride;
+    bool pauseNativePolling = !wantsNativeFallback && isAppleCacheOrLocal && !missingRequestedExtra;
     bool lowIntensityNative = !wantsNativeFallback &&
-     (timing.HasExplicitOffset(track.Key, providerId) || timing.HasAutoOffset(track.Key, providerId) || providerId == "apple_cache" || providerId == "amll" || providerId == "local") &&
-     !((displaySettings.ShowTranslation || displaySettings.ShowRomanization) && !docHasRequestedExtra);
+     (timing.HasExplicitOffset(track.Key, providerId) || timing.HasAutoOffset(track.Key, providerId) || isAppleCacheOrLocal || providerId == "amll") &&
+     !missingRequestedExtra;
     nativeLyrics.SetLowIntensityPolling(lowIntensityNative);
+    nativeLyrics.SetPollingPaused(pauseNativePolling);
    }
    double offset = timing.Read(track.Key, providerId);
    currentActiveOffset = offset;
@@ -639,6 +667,7 @@ namespace AMLyrics {
     b.Modifiers == System.Windows.Input.ModifierKeys.Control &&
     (b.Key == System.Windows.Input.Key.Left || b.Key == System.Windows.Input.Key.Right || b.Key == System.Windows.Input.Key.D0));
    check(InputBindings.Count == 8 && !hasTimingHotkeys, "Window: keyboard shortcuts registered without timing hotkeys");
+   check(settingsPanelInstance == null, "Window: startup defers creating settings panel until opened");
    check(System.Windows.Automation.AutomationProperties.GetName(settingsPanel).Length > 0, "Window: settings panel has accessible name");
    check(current.Text == "等待 Apple Music", "Window: disconnected state");
    var fake = media as TestMediaSource;
@@ -905,6 +934,7 @@ namespace AMLyrics {
    await lyrics.SelectAsync(fake.Sample.Track);
    ResizeLyrics(-100);
    fake.Sample.Track.IsPlaying = false; fake.Sample.Track.PositionSeconds = 18.4;
+   OpenSettings();
    ChangeTiming(0.1, false);
    check(displayedLineIndex == 2 && currentTimingLabel == "提前 0.1 秒" && settingsPanel.TimingStatusText.Contains("提前 0.1 秒") && !settingsPanel.TimingStatusText.Contains("1.5"),
     "Window: 0.1s calibration displays relative adjustment without exposing internal 1.5s baseline");
@@ -923,6 +953,7 @@ namespace AMLyrics {
    ChangeTiming(0, true);
    check(displayedLineIndex == 1 && timing.Read(fake.Sample.Track.Key) == 1.5 && currentTimingLabel == "默认" && settingsPanel.TimingStatusText.Contains("默认（0.0 秒）"),
     "Window: reset shows default 0.0s while retaining the internal baseline");
+   CloseSettings();
    fake.Sample.TimelineReliable = false; Refresh(); check(current.Text == "时间轴不可用", "Window: missing timeline state");
    fake.Sample.TimelineReliable = true; fake.Sample.Track.IsPlaying = false; Refresh(); check(currentStatusText == "已暂停", "Window: paused state");
    string[] untimedLines = {
@@ -938,8 +969,9 @@ namespace AMLyrics {
    check(currentStatusText == "仅有非同步歌词" && displayedLineIndex == -1 && untimedDocument != null && !untimedDocument.IsSynchronized &&
     string.Join("\n", untimedDocument.Lines.ConvertAll(line => line.Text)) == untimedText,
     "Window: unsynchronized text is labeled and preserves every source line");
-   hotkeyRegistered = true; lockHotkeyRegistered = false; UpdateHotkeyNotice(); Refresh();
+   hotkeyRegistered = true; lockHotkeyRegistered = false; UpdateHotkeyNotice(); OpenSettings(); Refresh();
    check(settingsPanel.DetailText.Contains("Ctrl+Alt+Shift+L"), "Window: hotkey registration failure surfaces in settings details");
+   CloseSettings();
    hotkeyRegistered = true; lockHotkeyRegistered = true; UpdateHotkeyNotice(); Refresh();
    fake.Sample = new MediaSample { Status = "Error", Message = "Test error" }; Refresh(); check(current.Text == "媒体读取失败", "Window: media error state");
    fake.Sample = new MediaSample { ReceivedAtUtc = DateTime.UtcNow.AddSeconds(-5) }; Refresh(); check(current.Text == "媒体连接中断", "Window: stale media state");
@@ -1173,8 +1205,8 @@ namespace AMLyrics {
     "Window: switching AnimationFps to 60 FPS keeps VSync rendering active with 60 FPS pacing");
    fake.Sample.Track.IsPlaying = false;
    Refresh();
-   check(!IsHighRefreshRenderActive && TimerInterval == TimeSpan.FromMilliseconds(50),
-    "Window: pausing unsubscribes CompositionTarget.Rendering and keeps idle 50ms timer");
+   check(!IsHighRefreshRenderActive && TimerInterval == TimeSpan.FromMilliseconds(300),
+    "Window: pausing unsubscribes CompositionTarget.Rendering and throttles timer to 300ms");
 
    // Independent Bevel settings window + zero ScrollViewer + clean page layout
    settingsPanel.SelectPage(0);
@@ -1360,47 +1392,57 @@ namespace AMLyrics {
      duetPausedAdaptive, duetDisabledResumesAdaptive, nonDuetResumesAdaptive));
 
    // 2-track to 3-track + BackgroundVocals height growth keeps hover toolbar outside bottom edge
-   CloseSettings();
-   displaySettings.AdaptiveWidthEnabled = false;
-   displaySettings.BackgroundOpacity = 0.0;
-   displaySettings.ShowTranslation = false;
-   displaySettings.ShowRomanization = false;
-   displaySettings.BackgroundVocalsEnabled = false;
-   userMaxWidth = LyricsLayoutMetrics.DefaultWidth;
-   Width = LyricsLayoutMetrics.DefaultWidth;
-   Left = Math.Round(wa.Left + (wa.Width - Width) / 2.0);
-   Top = wa.Top + 120;
-   ApplyDisplaySettings();
-   ApplyTrackLayoutMode(true, false);
-   current.BackgroundVocals = "";
-   current.SetLyricLine("夢灯籠", null);
-   next.SetLyricLine("この声が届く", null);
-   third.SetLyricLine("", null);
-   UpdateLayout();
-   overlayChrome.SetHovered(true);
-   Dispatcher.Invoke(new Action(() => { }), System.Windows.Threading.DispatcherPriority.ContextIdle);
-   UpdateLayout();
-   double twoTrackBottom = contentRoot.PointToScreen(new Point(0, contentRoot.ActualHeight)).Y;
-   double twoTrackToolbarTop = overlayChrome.HoverToolbarSurface.PointToScreen(new Point()).Y;
-   displaySettings.ShowTranslation = true;
-   displaySettings.ShowRomanization = true;
-   displaySettings.BackgroundVocalsEnabled = true;
-   ApplyDisplaySettings();
-   ApplyTrackLayoutMode(true, true);
-   current.BackgroundVocals = "(背景和声测试 Background Vocals)";
-   current.SetLyricLine("夢灯籠", null);
-   next.SetLyricLine("yumetourou", null);
-   third.SetLyricLine("梦灯笼", null);
-   UpdateLayout();
-   Dispatcher.Invoke(new Action(() => { }), System.Windows.Threading.DispatcherPriority.ContextIdle);
-   UpdateLayout();
-   double threeTrackBottom = contentRoot.PointToScreen(new Point(0, contentRoot.ActualHeight)).Y;
-   double threeTrackToolbarTop = overlayChrome.HoverToolbarSurface.PointToScreen(new Point()).Y;
-   overlayChrome.SetHovered(false);
-   current.BackgroundVocals = "";
-   displaySettings.ShowTranslation = false;
-   displaySettings.ShowRomanization = false;
-   ApplyDisplaySettings();
+   bool resumeTimerAfterThreeTrackCheck = timer.IsEnabled;
+   timer.Stop();
+   double twoTrackBottom = 0;
+   double twoTrackToolbarTop = 0;
+   double threeTrackBottom = 0;
+   double threeTrackToolbarTop = 0;
+   try {
+    CloseSettings();
+    displaySettings.AdaptiveWidthEnabled = false;
+    displaySettings.BackgroundOpacity = 0.0;
+    displaySettings.ShowTranslation = false;
+    displaySettings.ShowRomanization = false;
+    displaySettings.BackgroundVocalsEnabled = false;
+    userMaxWidth = LyricsLayoutMetrics.DefaultWidth;
+    Width = LyricsLayoutMetrics.DefaultWidth;
+    Left = Math.Round(wa.Left + (wa.Width - Width) / 2.0);
+    Top = wa.Top + 120;
+    ApplyDisplaySettings();
+    ApplyTrackLayoutMode(true, false);
+    current.BackgroundVocals = "";
+    current.SetLyricLine("夢灯籠", null);
+    next.SetLyricLine("この声が届く", null);
+    third.SetLyricLine("", null);
+    UpdateLayout();
+    overlayChrome.SetHovered(true);
+    Dispatcher.Invoke(new Action(() => { }), System.Windows.Threading.DispatcherPriority.ContextIdle);
+    UpdateLayout();
+    twoTrackBottom = contentRoot.PointToScreen(new Point(0, contentRoot.ActualHeight)).Y;
+    twoTrackToolbarTop = overlayChrome.HoverToolbarSurface.PointToScreen(new Point()).Y;
+    displaySettings.ShowTranslation = true;
+    displaySettings.ShowRomanization = true;
+    displaySettings.BackgroundVocalsEnabled = true;
+    ApplyDisplaySettings();
+    ApplyTrackLayoutMode(true, true);
+    current.BackgroundVocals = "(背景和声测试 Background Vocals)";
+    current.SetLyricLine("夢灯籠", null);
+    next.SetLyricLine("yumetourou", null);
+    third.SetLyricLine("梦灯笼", null);
+    UpdateLayout();
+    Dispatcher.Invoke(new Action(() => { }), System.Windows.Threading.DispatcherPriority.ContextIdle);
+    UpdateLayout();
+    threeTrackBottom = contentRoot.PointToScreen(new Point(0, contentRoot.ActualHeight)).Y;
+    threeTrackToolbarTop = overlayChrome.HoverToolbarSurface.PointToScreen(new Point()).Y;
+    overlayChrome.SetHovered(false);
+    current.BackgroundVocals = "";
+    displaySettings.ShowTranslation = false;
+    displaySettings.ShowRomanization = false;
+    ApplyDisplaySettings();
+   } finally {
+    if (resumeTimerAfterThreeTrackCheck) timer.Start();
+   }
    check(twoTrackToolbarTop >= twoTrackBottom - 2 && threeTrackBottom > twoTrackBottom + 15 &&
     threeTrackToolbarTop >= threeTrackBottom - 2,
     string.Format("Window: hover toolbar repositions below grown 3-track + BackgroundVocals overlay without overlapping lyrics (2T bottom={0:0.0}/tb={1:0.0}, 3T bottom={2:0.0}/tb={3:0.0})",
@@ -1481,7 +1523,8 @@ namespace AMLyrics {
    check(Math.Abs(leftDuringDrag1 - stripWinLeft0) < 0.001 && Math.Abs(widthDuringDrag1 - stripWinWidth0) < 0.001 &&
     Math.Abs(leftDuringDrag2 - stripWinLeft0) < 0.001 && Math.Abs(widthDuringDrag2 - stripWinWidth0) < 0.001 &&
     frameW2 > frameW1 + 80 &&
-    Math.Abs(stripPersisted.Width - 730) < 0.5 && Math.Abs(stripPersisted.Left - 190) < 0.5,
+    Math.Abs(stripPersisted.Width - 730) < 0.5 && Math.Abs(stripPersisted.Left - 190) < 0.5 &&
+    !stripModeActive && MaxWidth == LyricsLayoutMetrics.MaximumWidth && tracks.HorizontalAlignment == HorizontalAlignment.Stretch,
     string.Format("Window: Route B strip horizontal resize keeps top-level window stationary and persists exact visual bounds (f1={0:0.0}, f2={1:0.0}, finalW={2:0.0}, finalL={3:0.0})",
      frameW1, frameW2, stripPersisted.Width, stripPersisted.Left));
 

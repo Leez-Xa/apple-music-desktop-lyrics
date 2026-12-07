@@ -1050,6 +1050,8 @@ namespace AMLyrics {
    public bool HasSearchedAll;
   }
 
+  const int MaxCacheEntries = 24;
+
   readonly List<IOnlineLyricsSource> sources;
   readonly TimeSpan perSourceTimeout;
   readonly bool enableFastFirst;
@@ -1057,7 +1059,42 @@ namespace AMLyrics {
   readonly bool ownsAppleCacheProvider;
   readonly object gate = new object();
   readonly Dictionary<string, CachedEntry> cache = new Dictionary<string, CachedEntry>(StringComparer.Ordinal);
+  readonly LinkedList<string> cacheLru = new LinkedList<string>();
+  readonly Dictionary<string, LinkedListNode<string>> cacheNodes = new Dictionary<string, LinkedListNode<string>>(StringComparer.Ordinal);
   readonly Dictionary<string, string> preferredSources = new Dictionary<string, string>(StringComparer.Ordinal);
+
+  void TouchCacheLocked(string key) {
+   LinkedListNode<string> node;
+   if (cacheNodes.TryGetValue(key, out node)) {
+    if (!ReferenceEquals(node, cacheLru.First)) {
+     cacheLru.Remove(node);
+     cacheLru.AddFirst(node);
+    }
+   } else {
+    node = cacheLru.AddFirst(key);
+    cacheNodes[key] = node;
+   }
+  }
+
+  void PutCacheLocked(string key, CachedEntry entry) {
+   cache[key] = entry;
+   TouchCacheLocked(key);
+   while (cache.Count > MaxCacheEntries && cacheLru.Last != null) {
+    string oldestKey = cacheLru.Last.Value;
+    cacheLru.RemoveLast();
+    cacheNodes.Remove(oldestKey);
+    cache.Remove(oldestKey);
+   }
+  }
+
+  void RemoveCacheLocked(string key) {
+   cache.Remove(key);
+   LinkedListNode<string> node;
+   if (cacheNodes.TryGetValue(key, out node)) {
+    cacheLru.Remove(node);
+    cacheNodes.Remove(key);
+   }
+  }
 
   public event Action<TrackSnapshot, LyricDocument> NativeCacheArrived;
 
@@ -1075,10 +1112,6 @@ namespace AMLyrics {
 
   public MultiSourceLyricsProvider()
    : this(CreateDefaultSources(), TimeSpan.FromSeconds(4.5), true, new AppleMusicCacheLyricsProvider(), true) {
-   for (int i = 0; i < sources.Count; i++) {
-    var amll = sources[i] as AmllTtmlLyricsProvider;
-    if (amll != null) amll.PrewarmIndex();
-   }
   }
 
   static IOnlineLyricsSource[] CreateDefaultSources() {
@@ -1203,14 +1236,13 @@ namespace AMLyrics {
     CachedEntry current;
     if (!cache.TryGetValue(key, out current)) {
      current = new CachedEntry();
-     if (cache.Count >= 128) cache.Clear();
-     cache[key] = current;
     }
     current.Candidates = formattedCandidates;
     current.SelectedIndex = selectedIndex;
     current.Document = selectedDoc;
     current.Expires = DateTime.UtcNow.AddMinutes(720);
     current.HasSearchedAll = current.HasSearchedAll || hadSearchedAll;
+    PutCacheLocked(key, current);
    }
    return selectedDoc;
   }
@@ -1362,11 +1394,15 @@ namespace AMLyrics {
    string preferredProviderId = "";
    lock (gate) {
     CachedEntry cached;
-    if (cache.TryGetValue(key, out cached) && cached.Expires > DateTime.UtcNow) {
-     if (appleCacheProvider != null && cached.Document != null && !cached.Document.IsNativeAppleCache) {
-      appleCacheProvider.SetActiveTrack(track, cached.Document);
+    if (cache.TryGetValue(key, out cached)) {
+     if (cached.Expires > DateTime.UtcNow) {
+      TouchCacheLocked(key);
+      if (appleCacheProvider != null && cached.Document != null && !cached.Document.IsNativeAppleCache) {
+       appleCacheProvider.SetActiveTrack(track, cached.Document);
+      }
+      return cached.Document;
      }
-     return cached.Document;
+     RemoveCacheLocked(key);
     }
     preferredSources.TryGetValue(track.Key, out preferredProviderId);
    }
@@ -1398,23 +1434,7 @@ namespace AMLyrics {
        HasSearchedAll = sources.Count == 0
       };
       lock (gate) {
-       if (cache.Count >= 128) cache.Clear();
-       cache[key] = immediateEntry;
-      }
-
-      if (sources.Count > 0) {
-       var bgTasks = new List<Task<List<SourceCandidate>>>(sources.Count);
-       for (int i = 0; i < sources.Count; i++) {
-        bgTasks.Add(FetchSourceCandidatesIsolatedAsync(sources[i], track, CancellationToken.None));
-       }
-       var ignoredBg = CompleteRemainingInBackgroundAsync(
-        key,
-        immediateEntry,
-        metadata,
-        completedResults,
-        bgTasks,
-        AppleMusicCacheLyricsProvider.CacheProviderId,
-        0);
+       PutCacheLocked(key, immediateEntry);
       }
 
       return immediateDoc;
@@ -1522,8 +1542,7 @@ namespace AMLyrics {
     HasSearchedAll = !returnedEarly
    };
    lock (gate) {
-    if (cache.Count >= 128) cache.Clear();
-    cache[key] = entry;
+    PutCacheLocked(key, entry);
    }
 
    if (appleCacheProvider != null && selectedDoc != null && !selectedDoc.IsNativeAppleCache) {
@@ -1627,7 +1646,7 @@ namespace AMLyrics {
 
    lock (gate) {
     CachedEntry current;
-    if (!cache.TryGetValue(cacheKey, out current) || !ReferenceEquals(current, targetEntry)) {
+    if (!cache.TryGetValue(cacheKey, out current) || !ReferenceEquals(current, targetEntry) || current.HasSearchedAll) {
      return;
     }
 
@@ -1688,6 +1707,76 @@ namespace AMLyrics {
     await GetAsync(track, cancellationToken).ConfigureAwait(false);
    }
 
+   CachedEntry entryToExpand = null;
+   List<SourceCandidate> existingSnapshot = null;
+   string currentProviderId = "";
+   int currentRecordId = 0;
+   lock (gate) {
+    CachedEntry item;
+    if (cache.TryGetValue(key, out item) && item.Expires > DateTime.UtcNow && !item.HasSearchedAll && sources.Count > 0) {
+     entryToExpand = item;
+     existingSnapshot = item.Candidates != null ? new List<SourceCandidate>(item.Candidates) : new List<SourceCandidate>();
+     if (item.Candidates != null && item.Candidates.Count > 0) {
+      int idx = item.SelectedIndex >= 0 && item.SelectedIndex < item.Candidates.Count ? item.SelectedIndex : 0;
+      SourceCandidate curSel = item.Candidates[idx];
+      if (curSel != null) {
+       currentProviderId = curSel.ProviderId ?? "";
+       currentRecordId = curSel.RecordId;
+      }
+     }
+    }
+   }
+
+   if (entryToExpand != null) {
+    var expandTasks = new List<Task<List<SourceCandidate>>>(sources.Count);
+    for (int i = 0; i < sources.Count; i++) {
+     expandTasks.Add(FetchSourceCandidatesIsolatedAsync(sources[i], track, cancellationToken));
+    }
+    List<SourceCandidate>[] fetchedBatches = await Task.WhenAll(expandTasks).ConfigureAwait(false);
+    cancellationToken.ThrowIfCancellationRequested();
+
+    var merged = new List<SourceCandidate>(existingSnapshot.Count + sources.Count);
+    for (int i = 0; i < existingSnapshot.Count; i++) {
+     SourceCandidate sc = existingSnapshot[i];
+     if (sc != null && sc.Document != null && sc.Document.Lines != null && sc.Document.Lines.Count > 0) {
+      merged.Add(sc);
+     }
+    }
+    for (int i = 0; i < fetchedBatches.Length; i++) {
+     List<SourceCandidate> batch = fetchedBatches[i];
+     if (batch != null && batch.Count > 0) {
+      merged.AddRange(batch);
+     }
+    }
+
+    List<SourceCandidate> expandedCandidates = BuildFormattedCandidates(merged, metadata);
+    lock (gate) {
+     CachedEntry current;
+     if (cache.TryGetValue(key, out current) && ReferenceEquals(current, entryToExpand)) {
+      current.Candidates = expandedCandidates;
+      current.HasSearchedAll = true;
+      current.Expires = DateTime.UtcNow.AddMinutes(expandedCandidates.Count == 0 ? 2 : 720);
+      if (expandedCandidates.Count > 0) {
+       int keepIndex = -1;
+       if (currentRecordId > 0) {
+        keepIndex = expandedCandidates.FindIndex(c =>
+         string.Equals(c.ProviderId, currentProviderId, StringComparison.OrdinalIgnoreCase) &&
+         c.RecordId == currentRecordId);
+       }
+       if (keepIndex < 0 && !string.IsNullOrWhiteSpace(currentProviderId)) {
+        keepIndex = expandedCandidates.FindIndex(c => string.Equals(c.ProviderId, currentProviderId, StringComparison.OrdinalIgnoreCase));
+       }
+       current.SelectedIndex = keepIndex >= 0 ? keepIndex : 0;
+       current.Document = expandedCandidates[current.SelectedIndex].Document;
+      } else {
+       current.SelectedIndex = 0;
+       current.Document = null;
+      }
+      TouchCacheLocked(key);
+     }
+    }
+   }
+
    SourceCandidate next;
    lock (gate) {
     CachedEntry item;
@@ -1699,6 +1788,7 @@ namespace AMLyrics {
     next = item.Candidates[nextIndex];
     item.SelectedIndex = nextIndex;
     item.Document = next.Document;
+    TouchCacheLocked(key);
     if (total > 1 && !string.IsNullOrWhiteSpace(next.ProviderId)) {
      preferredSources[track.Key] = next.ProviderId;
     }
@@ -1712,7 +1802,7 @@ namespace AMLyrics {
   public void Invalidate(TrackSnapshot track) {
    if (track == null) return;
    string key = BuildCacheKey(track, track.DurationSeconds);
-   lock (gate) cache.Remove(key);
+   lock (gate) RemoveCacheLocked(key);
    LrclibLyricsProvider lrclib = LrclibProvider;
    if (lrclib != null) lrclib.Invalidate(track);
   }

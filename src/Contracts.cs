@@ -95,4 +95,7 @@ namespace AMLyrics {
  public interface ILyricsProvider {
   Task<LyricDocument> GetAsync(TrackSnapshot track, CancellationToken cancellationToken);
  }
+ public interface IMediaPlaybackController {
+  bool SendMediaCommand(string command);
+ }
 }

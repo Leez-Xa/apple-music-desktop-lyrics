@@ -8,7 +8,7 @@ $framework = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
 $compiler = Join-Path $framework 'csc.exe'
 if (-not (Test-Path -LiteralPath $compiler)) { throw '.NET Framework C# compiler is unavailable; see docs/README.md.' }
 $null = New-Item -ItemType Directory -Path $OutputDirectory
-$references = @('System.dll','System.Core.dll','System.Net.Http.dll','System.Xaml.dll','System.Xml.dll','System.Web.Extensions.dll','System.Drawing.dll','System.Windows.Forms.dll','WindowsBase.dll','PresentationCore.dll','PresentationFramework.dll','UIAutomationClient.dll','UIAutomationTypes.dll')
+$references = @('System.dll','System.Core.dll','System.Runtime.dll','System.Runtime.WindowsRuntime.dll','System.Runtime.InteropServices.WindowsRuntime.dll','System.Net.Http.dll','System.Xaml.dll','System.Xml.dll','System.Web.Extensions.dll','System.Drawing.dll','System.Windows.Forms.dll','WindowsBase.dll','PresentationCore.dll','PresentationFramework.dll','UIAutomationClient.dll','UIAutomationTypes.dll')
 $iconPath = Join-Path $root 'src\assets\app.ico'
 $arguments = @('/nologo','/target:winexe','/platform:x64','/optimize+','/warn:4','/utf8output',('/out:' + (Join-Path $OutputDirectory 'AppleMusicLyrics.exe')))
 if (Test-Path -LiteralPath $iconPath -PathType Leaf) {
@@ -19,13 +19,20 @@ foreach ($reference in $references) {
  if (-not (Test-Path -LiteralPath $path)) { $path = Join-Path (Join-Path $framework 'WPF') $reference }
  $arguments += '/reference:' + $path
 }
+$winMetaDir = Join-Path $env:WINDIR 'System32\WinMetadata'
+foreach ($winmd in @('Windows.Foundation.winmd','Windows.Media.winmd')) {
+ $winmdPath = Join-Path $winMetaDir $winmd
+ if (Test-Path -LiteralPath $winmdPath -PathType Leaf) {
+  $arguments += '/reference:' + $winmdPath
+ }
+}
 $sources = @(
  'AmllTtmlLyricsProvider.cs', 'AppleMusicCacheLyricsProvider.cs', 'AppleMusicNativeLyrics.cs', 'Contracts.cs', 'DesktopPlacement.cs', 'HostIpc.cs',
  'KoreanRomanizer.cs', 'KrcParser.cs', 'KugouLyricsProvider.cs', 'LiveVerification.cs', 'LrclibLyrics.cs',
  'Lyrics.cs', 'LyricsAutoCalibrator.cs', 'LyricsColorPickerDialog.cs', 'LyricsHitTestBridge.cs', 'LyricsLayout.cs',
  'LyricsOverlayChrome.cs', 'LyricsOverlayHover.cs', 'LyricsPreferencesStore.cs', 'LyricsRetimer.cs', 'LyricsSettingsPanel.cs',
  'LyricsTrackResolver.cs', 'LyricsUiContracts.cs', 'LyricsWindow.cs', 'MediaSource.cs',
- 'MultiSourceLyricsProvider.cs', 'PlaybackClock.cs', 'ProcessJobGuard.cs', 'Program.cs', 'WindowBehavior.cs', 'WordLyricsParsers.cs'
+ 'MultiSourceLyricsProvider.cs', 'NativeSmtcMediaSource.cs', 'PlaybackClock.cs', 'ProcessJobGuard.cs', 'Program.cs', 'WindowBehavior.cs', 'WordLyricsParsers.cs'
 )
 foreach ($source in $sources) {
  $sourcePath = Join-Path (Join-Path $root 'src') $source

@@ -392,7 +392,30 @@ namespace AMLyrics {
  }
 
  public sealed class LyricsTrackPresenter : Grid {
+  static readonly Brush DefaultForegroundBrush = CreateFrozenSolidBrush(Color.FromRgb(244, 248, 255));
+  static readonly Brush DefaultStrokeBrush = CreateFrozenSolidBrush(Color.FromArgb(220, 20, 11, 36));
+  static readonly Brush StaticShadowBrush = CreateFrozenSolidBrush(Color.FromArgb(205, 0, 0, 0));
+  static readonly Brush StaticBgShadowBrush = CreateFrozenSolidBrush(Color.FromArgb(135, 0, 0, 0));
+  static readonly TranslateTransform ShadowOffsetTransform = CreateFrozenTranslateTransform(0, LyricsLineLayoutEngine.ShadowOffsetY);
+
   readonly TranslateTransform shift = new TranslateTransform();
+  readonly TranslateTransform reusableMainTranslate = new TranslateTransform();
+  readonly TranslateTransform reusableFloatTranslate = new TranslateTransform();
+  readonly TranslateTransform reusableBgTranslate = new TranslateTransform();
+  readonly ScaleTransform reusableSwellScale = new ScaleTransform();
+  readonly RectangleGeometry reusableLeftClip = new RectangleGeometry();
+  readonly RectangleGeometry reusableCenterClip = new RectangleGeometry();
+  readonly RectangleGeometry reusableRightClip = new RectangleGeometry();
+  readonly LinearGradientBrush reusableOpacityMask;
+  readonly GradientStop opacityMaskStop0;
+  readonly GradientStop opacityMaskStop1;
+  readonly GradientStop opacityMaskStop2;
+  readonly GradientStop opacityMaskStop3;
+  double cachedMaskSpan = -1;
+  bool cachedMaskVertical;
+  double cachedMaskStop1 = -1;
+  double cachedMaskStop2 = -1;
+
   string text = "";
   string backgroundVocals = "";
   List<LyricWord> words = new List<LyricWord>();
@@ -414,12 +437,36 @@ namespace AMLyrics {
   bool wordFloatEnabled;
   bool wordGlowEnabled;
   double requestedFontSize = LyricsLayoutMetrics.DefaultFontSize;
-  Brush foregroundBrush = new SolidColorBrush(Color.FromRgb(244, 248, 255));
-  Brush strokeBrush = new SolidColorBrush(Color.FromArgb(220, 20, 11, 36));
+  Brush foregroundBrush = DefaultForegroundBrush;
+  Brush strokeBrush = DefaultStrokeBrush;
   Color highlightStartColor = Color.FromRgb(0xFF, 0x2A, 0x85);
   Color highlightEndColor = Color.FromRgb(0x00, 0xF0, 0xFF);
   Geometry glyphs;
   Geometry bgGlyphs;
+  double cachedDpiScaleY = 1.0;
+  Pen cachedOutlinePen;
+  bool cachedOutlineStrokeEnabled;
+  Brush cachedOutlineSourceBrush;
+  Color cachedOutlineColor;
+  Pen cachedBgOutlinePen;
+  bool cachedBgOutlineStrokeEnabled;
+  Brush cachedBgOutlineSourceBrush;
+  Color cachedBgOutlineColor;
+  Brush cachedBgBrush;
+  Brush cachedBgSourceBrush;
+  Color cachedBgSourceColor;
+  Brush cachedPlayedBrush;
+  Color cachedPlayedStart;
+  Color cachedPlayedEnd;
+  LyricsOrientation cachedPlayedOrientation;
+  double cachedPlayedSpan = -1;
+  Brush cachedGlowBrush;
+  Pen cachedGlowPen;
+  Color cachedGlowStart;
+  Color cachedGlowEnd;
+  LyricsOrientation cachedGlowOrientation;
+  double cachedGlowSpan = -1;
+  double cachedGlowThickness = -1;
   double textWidth;
   double bgTextWidth;
   double bgDrawingHeight;
@@ -445,12 +492,52 @@ namespace AMLyrics {
   double timedLineShiftY;
   double currentFloatOffsetY;
   double currentSwellScale = 1.0;
+  bool hasRenderedVisualState;
+  double renderedProgressX;
+  int renderedActiveWordIndex = -1;
+  double renderedFloatOffsetY;
+  double renderedSwellScale = 1.0;
+  double renderedWordShiftX;
+  double renderedWordShiftY;
+  double renderedTimedLineShiftX;
+  double renderedTimedLineShiftY;
 
   public LyricsTrackPresenter() {
    ClipToBounds = true;
    Focusable = false;
+   opacityMaskStop0 = new GradientStop(Color.FromArgb(255, 255, 255, 255), 0.0);
+   opacityMaskStop1 = new GradientStop(Color.FromArgb(255, 255, 255, 255), 0.0);
+   opacityMaskStop2 = new GradientStop(Color.FromArgb(0, 255, 255, 255), 0.0);
+   opacityMaskStop3 = new GradientStop(Color.FromArgb(0, 255, 255, 255), 1.0);
+   var maskStops = new GradientStopCollection(4);
+   maskStops.Add(opacityMaskStop0);
+   maskStops.Add(opacityMaskStop1);
+   maskStops.Add(opacityMaskStop2);
+   maskStops.Add(opacityMaskStop3);
+   reusableOpacityMask = new LinearGradientBrush(maskStops, new Point(0, 0), new Point(1, 0)) {
+    MappingMode = BrushMappingMode.Absolute
+   };
+   UpdateCachedDpi();
+   Loaded += (s, e) => UpdateCachedDpi();
    shift.Changed += (s, e) => InvalidateVisual();
    AutomationProperties.SetName(this, "歌词显示轨道");
+  }
+
+  static Brush CreateFrozenSolidBrush(Color color) {
+   var brush = new SolidColorBrush(color);
+   brush.Freeze();
+   return brush;
+  }
+
+  static TranslateTransform CreateFrozenTranslateTransform(double x, double y) {
+   var transform = new TranslateTransform(x, y);
+   transform.Freeze();
+   return transform;
+  }
+
+  void UpdateCachedDpi() {
+   DpiScale dpi = VisualTreeHelper.GetDpi(this);
+   cachedDpiScaleY = dpi.DpiScaleY > 0 ? dpi.DpiScaleY : 1.0;
   }
 
   public string Text {
@@ -481,7 +568,15 @@ namespace AMLyrics {
   }
   public LyricsOrientation Orientation {
    get { return orientation; }
-   set { if (orientation != value) { orientation = value; RefreshLayout(); } }
+   set {
+    if (orientation != value) {
+     orientation = value;
+     cachedPlayedBrush = null;
+     cachedGlowBrush = null;
+     cachedGlowPen = null;
+     RefreshLayout();
+    }
+   }
   }
   public LyricsHorizontalAnchor HorizontalAnchor {
    get { return horizontalAnchor; }
@@ -499,11 +594,27 @@ namespace AMLyrics {
   }
   public Color HighlightStartColor {
    get { return highlightStartColor; }
-   set { if (highlightStartColor != value) { highlightStartColor = value; InvalidateVisual(); } }
+   set {
+    if (highlightStartColor != value) {
+     highlightStartColor = value;
+     cachedPlayedBrush = null;
+     cachedGlowBrush = null;
+     cachedGlowPen = null;
+     InvalidateVisual();
+    }
+   }
   }
   public Color HighlightEndColor {
    get { return highlightEndColor; }
-   set { if (highlightEndColor != value) { highlightEndColor = value; InvalidateVisual(); } }
+   set {
+    if (highlightEndColor != value) {
+     highlightEndColor = value;
+     cachedPlayedBrush = null;
+     cachedGlowBrush = null;
+     cachedGlowPen = null;
+     InvalidateVisual();
+    }
+   }
   }
   public bool WordFloatEnabled {
    get { return wordFloatEnabled; }
@@ -523,15 +634,38 @@ namespace AMLyrics {
   }
   public Brush ForegroundBrush {
    get { return foregroundBrush; }
-   set { foregroundBrush = value ?? Brushes.White; InvalidateVisual(); }
+   set {
+    Brush updated = value ?? DefaultForegroundBrush;
+    if (ReferenceEquals(foregroundBrush, updated)) return;
+    foregroundBrush = updated;
+    cachedBgBrush = null;
+    cachedBgSourceBrush = null;
+    InvalidateVisual();
+   }
   }
   public Brush StrokeBrush {
    get { return strokeBrush; }
-   set { strokeBrush = value ?? Brushes.Transparent; InvalidateVisual(); }
+   set {
+    Brush updated = value ?? DefaultStrokeBrush;
+    if (ReferenceEquals(strokeBrush, updated)) return;
+    strokeBrush = updated;
+    cachedOutlinePen = null;
+    cachedOutlineSourceBrush = null;
+    cachedBgOutlinePen = null;
+    cachedBgOutlineSourceBrush = null;
+    InvalidateVisual();
+   }
   }
   public bool StrokeEnabled {
    get { return strokeEnabled; }
-   set { if (strokeEnabled != value) { strokeEnabled = value; RefreshLayout(); } }
+   set {
+    if (strokeEnabled != value) {
+     strokeEnabled = value;
+     cachedOutlinePen = null;
+     cachedBgOutlinePen = null;
+     RefreshLayout();
+    }
+   }
   }
   public bool ShadowEnabled {
    get { return shadowEnabled; }
@@ -593,8 +727,57 @@ namespace AMLyrics {
 
   public void SetPlaybackTime(double seconds) {
    playbackSeconds = double.IsNaN(seconds) || double.IsInfinity(seconds) ? 0 : Math.Max(0, seconds);
+   double prevProgressX = hasRenderedVisualState ? renderedProgressX : currentProgressX;
+   int prevActiveWordIndex = hasRenderedVisualState ? renderedActiveWordIndex : activeWordIndex;
+   double prevFloatOffsetY = hasRenderedVisualState ? renderedFloatOffsetY : currentFloatOffsetY;
+   double prevSwellScale = hasRenderedVisualState ? renderedSwellScale : currentSwellScale;
+   double prevWordShiftX = hasRenderedVisualState ? renderedWordShiftX : wordShiftX;
+   double prevWordShiftY = hasRenderedVisualState ? renderedWordShiftY : wordShiftY;
+   double prevTimedLineShiftX = hasRenderedVisualState ? renderedTimedLineShiftX : timedLineShiftX;
+   double prevTimedLineShiftY = hasRenderedVisualState ? renderedTimedLineShiftY : timedLineShiftY;
+
    UpdatePlaybackState();
-   InvalidateVisual();
+
+   double totalSpan = orientation == LyricsOrientation.Vertical ? verticalContentHeight : textWidth;
+   bool reachedFullSpan = totalSpan > 0 && currentProgressX >= totalSpan && prevProgressX < totalSpan;
+   bool visualChanged = !hasRenderedVisualState ||
+    activeWordIndex != prevActiveWordIndex ||
+    reachedFullSpan ||
+    HasPixelDelta(prevProgressX, currentProgressX, 0.25) ||
+    HasPixelDelta(prevFloatOffsetY, currentFloatOffsetY, 0.25) ||
+    HasScaleDelta(prevSwellScale, currentSwellScale, 0.002) ||
+    HasPixelDelta(prevWordShiftX, wordShiftX, 0.25) ||
+    HasPixelDelta(prevWordShiftY, wordShiftY, 0.25) ||
+    HasPixelDelta(prevTimedLineShiftX, timedLineShiftX, 0.25) ||
+    HasPixelDelta(prevTimedLineShiftY, timedLineShiftY, 0.25);
+
+   if (visualChanged) {
+    RecordRenderedVisualState();
+    InvalidateVisual();
+   }
+  }
+
+  static bool HasPixelDelta(double before, double after, double threshold) {
+   if ((before == 0.0) != (after == 0.0)) return true;
+   return Math.Abs(after - before) >= threshold;
+  }
+
+  static bool HasScaleDelta(double before, double after, double threshold) {
+   if ((before == 1.0) != (after == 1.0)) return true;
+   if ((before == 0.0) != (after == 0.0)) return true;
+   return Math.Abs(after - before) >= threshold;
+  }
+
+  void RecordRenderedVisualState() {
+   hasRenderedVisualState = true;
+   renderedProgressX = currentProgressX;
+   renderedActiveWordIndex = activeWordIndex;
+   renderedFloatOffsetY = currentFloatOffsetY;
+   renderedSwellScale = currentSwellScale;
+   renderedWordShiftX = wordShiftX;
+   renderedWordShiftY = wordShiftY;
+   renderedTimedLineShiftX = timedLineShiftX;
+   renderedTimedLineShiftY = timedLineShiftY;
   }
 
   public void SetLineTimeWindow(double startSeconds, double endSeconds) {
@@ -636,9 +819,14 @@ namespace AMLyrics {
           endSeconds > startSeconds;
   }
 
-  void RefreshLayout() { InvalidateMeasure(); InvalidateVisual(); }
+  void RefreshLayout() {
+   hasRenderedVisualState = false;
+   InvalidateMeasure();
+   InvalidateVisual();
+  }
 
   protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi) {
+   cachedDpiScaleY = newDpi.DpiScaleY > 0 ? newDpi.DpiScaleY : 1.0;
    base.OnDpiChanged(oldDpi, newDpi);
    RefreshLayout();
   }
@@ -671,6 +859,7 @@ namespace AMLyrics {
    verticalContentHeight = 0;
    verticalRunCount = 0;
    var dpi = VisualTreeHelper.GetDpi(this);
+   cachedDpiScaleY = dpi.DpiScaleY > 0 ? dpi.DpiScaleY : 1.0;
    var typeface = new Typeface(family, FontStyles.Normal, weight, FontStretches.Normal);
    Func<string, double, FormattedText> format = (line, size) => LyricsLineLayoutEngine.CreateWpfFormattedText(line, size, typeface, dpi.PixelsPerDip);
    string lineText = SanitizeSingleLine(text);
@@ -688,6 +877,7 @@ namespace AMLyrics {
    }
    textWidth = measured.WidthIncludingTrailingWhitespace;
    glyphs = measured.BuildGeometry(new Point());
+   if (glyphs != null && glyphs.CanFreeze) glyphs.Freeze();
    if (isPrimaryTrack && words != null && words.Count > 0 && Presentation.Mode != LyricsLongLineMode.Ellipsis && lineText.Length > 0) {
     wordSpans = BuildWordSpans(lineText, measured, glyphs, textWidth, words);
    } else {
@@ -716,6 +906,7 @@ namespace AMLyrics {
     }
     bgTextWidth = bgFormatted.WidthIncludingTrailingWhitespace;
     bgGlyphs = bgFormatted.BuildGeometry(new Point());
+    if (bgGlyphs != null && bgGlyphs.CanFreeze) bgGlyphs.Freeze();
     var bgVertical = LyricsLineLayoutEngine.MeasureVertical(bgFormatted, bgGlyphs, strokeEnabled, shadowEnabled, dpi.DpiScaleY, 0);
     bgDrawingHeight = bgVertical.Height;
     bgDrawingOffsetY = bgVertical.DrawingOffsetY;
@@ -741,6 +932,7 @@ namespace AMLyrics {
     : Math.Max(1, availableSize.Height);
    lastMeasureHeight = viewportHeight;
    var dpi = VisualTreeHelper.GetDpi(this);
+   cachedDpiScaleY = dpi.DpiScaleY > 0 ? dpi.DpiScaleY : 1.0;
    var typeface = new Typeface(family, FontStyles.Normal, weight, FontStretches.Normal);
    double fontSize = LyricsLayoutMetrics.ClampTrackFontSize(requestedFontSize);
    verticalColumnWidth = LyricsLayoutMetrics.ComputeVerticalColumnWidth(fontSize, strokeEnabled);
@@ -1045,6 +1237,140 @@ namespace AMLyrics {
     currentFloatOffsetY = 0;
     currentSwellScale = 1.0;
    }
+   SyncOpacityMaskState();
+  }
+
+  void SyncOpacityMaskState() {
+   if (!isPrimaryTrack || wordSpans.Length == 0 || currentProgressX <= 0.01 || Presentation == null) return;
+   bool vertical = orientation == LyricsOrientation.Vertical;
+   double contentSpan = vertical ? verticalContentHeight : textWidth;
+   GetOpacityMask(vertical, contentSpan);
+  }
+
+  static Brush EnsureFrozenBrush(Brush source) {
+   if (source == null) return null;
+   if (source.IsFrozen) return source;
+   if (source.CanFreeze) {
+    Brush copy = source.Clone();
+    if (copy.CanFreeze) {
+     copy.Freeze();
+     return copy;
+    }
+   }
+   return source;
+  }
+
+  Pen GetOutlinePen() {
+   if (!strokeEnabled) return null;
+   Brush src = strokeBrush ?? DefaultStrokeBrush;
+   SolidColorBrush scb = src as SolidColorBrush;
+   Color color = scb != null ? scb.Color : default(Color);
+   if (cachedOutlinePen != null &&
+       cachedOutlineStrokeEnabled == strokeEnabled &&
+       ReferenceEquals(cachedOutlineSourceBrush, src) &&
+       (scb == null || cachedOutlineColor == color)) {
+    return cachedOutlinePen;
+   }
+   Brush frozenBrush = EnsureFrozenBrush(src);
+   var pen = new Pen(frozenBrush, LyricsLineLayoutEngine.StrokeThickness) { LineJoin = PenLineJoin.Round };
+   if (pen.CanFreeze) pen.Freeze();
+   cachedOutlinePen = pen;
+   cachedOutlineStrokeEnabled = strokeEnabled;
+   cachedOutlineSourceBrush = src;
+   cachedOutlineColor = color;
+   return pen;
+  }
+
+  Pen GetBgOutlinePen() {
+   if (!strokeEnabled) return null;
+   Brush src = strokeBrush ?? DefaultStrokeBrush;
+   SolidColorBrush scb = src as SolidColorBrush;
+   Color color = scb != null ? scb.Color : default(Color);
+   if (cachedBgOutlinePen != null &&
+       cachedBgOutlineStrokeEnabled == strokeEnabled &&
+       ReferenceEquals(cachedBgOutlineSourceBrush, src) &&
+       (scb == null || cachedBgOutlineColor == color)) {
+    return cachedBgOutlinePen;
+   }
+   Brush frozenBrush = EnsureFrozenBrush(src);
+   var pen = new Pen(frozenBrush, Math.Max(0.8, LyricsLineLayoutEngine.StrokeThickness * 0.72)) { LineJoin = PenLineJoin.Round };
+   if (pen.CanFreeze) pen.Freeze();
+   cachedBgOutlinePen = pen;
+   cachedBgOutlineStrokeEnabled = strokeEnabled;
+   cachedBgOutlineSourceBrush = src;
+   cachedBgOutlineColor = color;
+   return pen;
+  }
+
+  Brush GetBgBrush() {
+   Brush src = foregroundBrush ?? DefaultForegroundBrush;
+   SolidColorBrush scb = src as SolidColorBrush;
+   Color fgColor = scb != null ? scb.Color : Color.FromRgb(244, 248, 255);
+   if (cachedBgBrush != null &&
+       ReferenceEquals(cachedBgSourceBrush, src) &&
+       cachedBgSourceColor == fgColor) {
+    return cachedBgBrush;
+   }
+   var bg = new SolidColorBrush(Color.FromArgb(158, fgColor.R, fgColor.G, fgColor.B));
+   if (bg.CanFreeze) bg.Freeze();
+   cachedBgBrush = bg;
+   cachedBgSourceBrush = src;
+   cachedBgSourceColor = fgColor;
+   return bg;
+  }
+
+  Brush GetPlayedBrush() {
+   bool vertical = orientation == LyricsOrientation.Vertical;
+   double span = vertical ? Math.Max(1.0, verticalContentHeight) : Math.Max(1.0, textWidth);
+   if (cachedPlayedBrush != null &&
+       cachedPlayedStart == highlightStartColor &&
+       cachedPlayedEnd == highlightEndColor &&
+       cachedPlayedOrientation == orientation &&
+       Math.Abs(cachedPlayedSpan - span) < 0.001) {
+    return cachedPlayedBrush;
+   }
+   Point endPoint = vertical ? new Point(0, span) : new Point(span, 0);
+   var brush = new LinearGradientBrush(highlightStartColor, highlightEndColor, new Point(0, 0), endPoint) {
+    MappingMode = BrushMappingMode.Absolute
+   };
+   if (brush.CanFreeze) brush.Freeze();
+   cachedPlayedBrush = brush;
+   cachedPlayedStart = highlightStartColor;
+   cachedPlayedEnd = highlightEndColor;
+   cachedPlayedOrientation = orientation;
+   cachedPlayedSpan = span;
+   return brush;
+  }
+
+  Pen GetGlowPen() {
+   bool vertical = orientation == LyricsOrientation.Vertical;
+   double span = vertical ? Math.Max(1.0, verticalContentHeight) : Math.Max(1.0, textWidth);
+   double thickness = Math.Max(3.5, Presentation.FontSize * 0.18);
+   if (cachedGlowPen != null &&
+       cachedGlowStart == highlightStartColor &&
+       cachedGlowEnd == highlightEndColor &&
+       cachedGlowOrientation == orientation &&
+       Math.Abs(cachedGlowSpan - span) < 0.001 &&
+       Math.Abs(cachedGlowThickness - thickness) < 0.001) {
+    return cachedGlowPen;
+   }
+   Color glowStart = Color.FromArgb(85, highlightStartColor.R, highlightStartColor.G, highlightStartColor.B);
+   Color glowEnd = Color.FromArgb(85, highlightEndColor.R, highlightEndColor.G, highlightEndColor.B);
+   Point endPoint = vertical ? new Point(0, span) : new Point(span, 0);
+   var glowBrush = new LinearGradientBrush(glowStart, glowEnd, new Point(0, 0), endPoint) {
+    MappingMode = BrushMappingMode.Absolute
+   };
+   if (glowBrush.CanFreeze) glowBrush.Freeze();
+   var glowPen = new Pen(glowBrush, thickness) { LineJoin = PenLineJoin.Round };
+   if (glowPen.CanFreeze) glowPen.Freeze();
+   cachedGlowBrush = glowBrush;
+   cachedGlowPen = glowPen;
+   cachedGlowStart = highlightStartColor;
+   cachedGlowEnd = highlightEndColor;
+   cachedGlowOrientation = orientation;
+   cachedGlowSpan = span;
+   cachedGlowThickness = thickness;
+   return glowPen;
   }
 
   double ResolveHorizontalX(double contentWidth) {
@@ -1056,6 +1382,7 @@ namespace AMLyrics {
   protected override void OnRender(DrawingContext drawingContext) {
    base.OnRender(drawingContext);
    if (Presentation == null || glyphs == null || glyphs.IsEmpty()) return;
+   RecordRenderedVisualState();
    if (orientation == LyricsOrientation.Vertical) {
     RenderVerticalMode(drawingContext);
     return;
@@ -1068,8 +1395,7 @@ namespace AMLyrics {
     ? Math.Max(drawingHeight, ActualHeight - bgDrawingHeight - LyricsLayoutMetrics.CompactTrackGap)
     : ActualHeight;
    double y = (primarySlotHeight - drawingHeight) / 2.0 + drawingOffsetY;
-   var dpi = VisualTreeHelper.GetDpi(this);
-   double dpiScaleY = dpi.DpiScaleY > 0 ? dpi.DpiScaleY : 1.0;
+   double dpiScaleY = cachedDpiScaleY > 0 ? cachedDpiScaleY : 1.0;
    if (alignInkToTop) {
     double glyphTop = glyphs.Bounds.Top;
     double inkTop = glyphTop - (strokeEnabled ? LyricsLineLayoutEngine.StrokeThickness / 2 : 0);
@@ -1077,8 +1403,8 @@ namespace AMLyrics {
     y = 1.0 / dpiScaleY - inkTop;
    }
 
-   Pen outline = strokeEnabled ? new Pen(strokeBrush, LyricsLineLayoutEngine.StrokeThickness) { LineJoin = PenLineJoin.Round } : null;
-   Brush shadowBrush = shadowEnabled ? new SolidColorBrush(Color.FromArgb(205, 0, 0, 0)) : null;
+   Pen outline = GetOutlinePen();
+   Brush shadowBrush = shadowEnabled ? StaticShadowBrush : null;
 
    if (!isPrimaryTrack) {
     double staticX = Presentation.Mode == LyricsLongLineMode.Marquee ? shift.X : ResolveHorizontalX(textWidth);
@@ -1086,9 +1412,7 @@ namespace AMLyrics {
     return;
    }
 
-   var playedBrush = new LinearGradientBrush(highlightStartColor, highlightEndColor, new Point(0, 0), new Point(Math.Max(1, textWidth), 0)) {
-    MappingMode = BrushMappingMode.Absolute
-   };
+   Brush playedBrush = GetPlayedBrush();
 
    if (wordSpans.Length == 0) {
     double lineX = Presentation.Mode == LyricsLongLineMode.Marquee
@@ -1100,7 +1424,7 @@ namespace AMLyrics {
      ? KaraokeSweepMath.ComputeActiveWordShiftX(currentProgressX, ActualWidth, textWidth, strokeEnabled)
      : ResolveHorizontalX(textWidth);
 
-    LinearGradientBrush opacityMask = BuildHorizontalOpacityMask();
+    LinearGradientBrush opacityMask = GetOpacityMask(false, textWidth);
     bool swellActive = wordFloatEnabled && activeWordIndex >= 0 && activeWordIndex < wordSpans.Length &&
      (Math.Abs(currentFloatOffsetY) > 0.02 || Math.Abs(currentSwellScale - 1.0) > 0.001);
     if (!swellActive) {
@@ -1115,21 +1439,30 @@ namespace AMLyrics {
      double wordCenterY = gb.IsEmpty ? Presentation.FontSize * 0.5 : (gb.Top + gb.Bottom) / 2.0;
 
      if (leftBoundary > 0.01) {
-      drawingContext.PushClip(new RectangleGeometry(new Rect(0, 0, leftBoundary, primarySlotHeight)));
+      reusableLeftClip.Rect = new Rect(0, 0, leftBoundary, primarySlotHeight);
+      drawingContext.PushClip(reusableLeftClip);
       RenderWordSweepSlice(drawingContext, x, y, playedBrush, outline, shadowBrush, opacityMask);
       drawingContext.Pop();
      }
      if (rightBoundary > leftBoundary + 0.01) {
-      drawingContext.PushClip(new RectangleGeometry(new Rect(leftBoundary, 0, rightBoundary - leftBoundary, primarySlotHeight)));
-      drawingContext.PushTransform(new TranslateTransform(x, y + snappedOffsetY));
-      drawingContext.PushTransform(new ScaleTransform(currentSwellScale, currentSwellScale, wordCenterX, wordCenterY));
+      reusableCenterClip.Rect = new Rect(leftBoundary, 0, rightBoundary - leftBoundary, primarySlotHeight);
+      drawingContext.PushClip(reusableCenterClip);
+      reusableFloatTranslate.X = x;
+      reusableFloatTranslate.Y = y + snappedOffsetY;
+      drawingContext.PushTransform(reusableFloatTranslate);
+      reusableSwellScale.ScaleX = currentSwellScale;
+      reusableSwellScale.ScaleY = currentSwellScale;
+      reusableSwellScale.CenterX = wordCenterX;
+      reusableSwellScale.CenterY = wordCenterY;
+      drawingContext.PushTransform(reusableSwellScale);
       RenderWordSweepGeometryLocal(drawingContext, playedBrush, outline, shadowBrush, opacityMask);
       drawingContext.Pop();
       drawingContext.Pop();
       drawingContext.Pop();
      }
      if (ActualWidth > rightBoundary + 0.01) {
-      drawingContext.PushClip(new RectangleGeometry(new Rect(rightBoundary, 0, ActualWidth - rightBoundary, primarySlotHeight)));
+      reusableRightClip.Rect = new Rect(rightBoundary, 0, ActualWidth - rightBoundary, primarySlotHeight);
+      drawingContext.PushClip(reusableRightClip);
       RenderWordSweepSlice(drawingContext, x, y, playedBrush, outline, shadowBrush, opacityMask);
       drawingContext.Pop();
      }
@@ -1139,13 +1472,14 @@ namespace AMLyrics {
    if (bgGlyphs != null && !bgGlyphs.IsEmpty()) {
     double bgX = ResolveHorizontalX(bgTextWidth);
     double bgY = primarySlotHeight + LyricsLayoutMetrics.CompactTrackGap + bgDrawingOffsetY;
-    Color fgColor = foregroundBrush is SolidColorBrush ? ((SolidColorBrush)foregroundBrush).Color : Color.FromRgb(244, 248, 255);
-    var bgBrush = new SolidColorBrush(Color.FromArgb(158, fgColor.R, fgColor.G, fgColor.B));
-    Pen bgOutline = strokeEnabled ? new Pen(strokeBrush, Math.Max(0.8, LyricsLineLayoutEngine.StrokeThickness * 0.72)) { LineJoin = PenLineJoin.Round } : null;
-    Brush bgShadow = shadowEnabled ? new SolidColorBrush(Color.FromArgb(135, 0, 0, 0)) : null;
-    drawingContext.PushTransform(new TranslateTransform(bgX, bgY));
+    Brush bgBrush = GetBgBrush();
+    Pen bgOutline = GetBgOutlinePen();
+    Brush bgShadow = shadowEnabled ? StaticBgShadowBrush : null;
+    reusableBgTranslate.X = bgX;
+    reusableBgTranslate.Y = bgY;
+    drawingContext.PushTransform(reusableBgTranslate);
     if (bgShadow != null) {
-     drawingContext.PushTransform(new TranslateTransform(0, LyricsLineLayoutEngine.ShadowOffsetY));
+     drawingContext.PushTransform(ShadowOffsetTransform);
      drawingContext.DrawGeometry(bgShadow, null, bgGlyphs);
      drawingContext.Pop();
     }
@@ -1170,67 +1504,58 @@ namespace AMLyrics {
     y = Math.Max(0, (ActualHeight - verticalContentHeight) / 2.0);
    }
 
-   Pen outline = strokeEnabled ? new Pen(strokeBrush, LyricsLineLayoutEngine.StrokeThickness) { LineJoin = PenLineJoin.Round } : null;
-   Brush shadowBrush = shadowEnabled ? new SolidColorBrush(Color.FromArgb(205, 0, 0, 0)) : null;
+   Pen outline = GetOutlinePen();
+   Brush shadowBrush = shadowEnabled ? StaticShadowBrush : null;
 
    if (!isPrimaryTrack) {
     RenderStaticLine(drawingContext, 0, y, foregroundBrush, outline, shadowBrush, false);
     return;
    }
 
-   var playedBrush = new LinearGradientBrush(highlightStartColor, highlightEndColor, new Point(0, 0), new Point(0, Math.Max(1, verticalContentHeight))) {
-    MappingMode = BrushMappingMode.Absolute
-   };
+   Brush playedBrush = GetPlayedBrush();
 
    if (wordSpans.Length == 0) {
     RenderStaticLine(drawingContext, 0, y, playedBrush, outline, shadowBrush, wordGlowEnabled);
     return;
    }
 
-   LinearGradientBrush opacityMask = BuildVerticalOpacityMask();
+   LinearGradientBrush opacityMask = GetOpacityMask(true, verticalContentHeight);
    RenderWordSweepSlice(drawingContext, 0, y, playedBrush, outline, shadowBrush, opacityMask);
   }
 
-  LinearGradientBrush BuildHorizontalOpacityMask() {
+  LinearGradientBrush GetOpacityMask(bool vertical, double contentSpan) {
    if (currentProgressX <= 0.01) return null;
    double feather = KaraokeSweepMath.ComputeFeatherWidth(Presentation.FontSize);
    double maskStart = currentProgressX;
    double maskEnd = currentProgressX + feather;
-   double brushSpan = Math.Max(1.0, Math.Max(textWidth, maskEnd));
+   double brushSpan = Math.Max(1.0, Math.Max(contentSpan, maskEnd));
    double stop1 = Math.Min(1.0, maskStart / brushSpan);
    double stop2 = Math.Min(1.0, maskEnd / brushSpan);
-   var stops = new GradientStopCollection();
-   stops.Add(new GradientStop(Color.FromArgb(255, 255, 255, 255), 0.0));
-   stops.Add(new GradientStop(Color.FromArgb(255, 255, 255, 255), stop1));
-   stops.Add(new GradientStop(Color.FromArgb(0, 255, 255, 255), stop2));
-   if (stop2 < 1.0) stops.Add(new GradientStop(Color.FromArgb(0, 255, 255, 255), 1.0));
-   return new LinearGradientBrush(stops, new Point(0, 0), new Point(brushSpan, 0)) {
-    MappingMode = BrushMappingMode.Absolute
-   };
-  }
-
-  LinearGradientBrush BuildVerticalOpacityMask() {
-   if (currentProgressX <= 0.01) return null;
-   double feather = KaraokeSweepMath.ComputeFeatherWidth(Presentation.FontSize);
-   double maskStart = currentProgressX;
-   double maskEnd = currentProgressX + feather;
-   double brushSpan = Math.Max(1.0, Math.Max(verticalContentHeight, maskEnd));
-   double stop1 = Math.Min(1.0, maskStart / brushSpan);
-   double stop2 = Math.Min(1.0, maskEnd / brushSpan);
-   var stops = new GradientStopCollection();
-   stops.Add(new GradientStop(Color.FromArgb(255, 255, 255, 255), 0.0));
-   stops.Add(new GradientStop(Color.FromArgb(255, 255, 255, 255), stop1));
-   stops.Add(new GradientStop(Color.FromArgb(0, 255, 255, 255), stop2));
-   if (stop2 < 1.0) stops.Add(new GradientStop(Color.FromArgb(0, 255, 255, 255), 1.0));
-   return new LinearGradientBrush(stops, new Point(0, 0), new Point(0, brushSpan)) {
-    MappingMode = BrushMappingMode.Absolute
-   };
+   if (cachedMaskVertical != vertical || Math.Abs(cachedMaskSpan - brushSpan) > 1e-6) {
+    reusableOpacityMask.EndPoint = vertical ? new Point(0, brushSpan) : new Point(brushSpan, 0);
+    cachedMaskVertical = vertical;
+    cachedMaskSpan = brushSpan;
+   }
+   if (Math.Abs(cachedMaskStop1 - stop1) > 1e-7 || Math.Abs(cachedMaskStop2 - stop2) > 1e-7) {
+    if (stop1 > cachedMaskStop2) {
+     opacityMaskStop2.Offset = stop2;
+     opacityMaskStop1.Offset = stop1;
+    } else {
+     opacityMaskStop1.Offset = stop1;
+     opacityMaskStop2.Offset = stop2;
+    }
+    cachedMaskStop1 = stop1;
+    cachedMaskStop2 = stop2;
+   }
+   return reusableOpacityMask;
   }
 
   void RenderStaticLine(DrawingContext drawingContext, double x, double y, Brush fillBrush, Pen outline, Brush shadowBrush, bool withGlow) {
-   drawingContext.PushTransform(new TranslateTransform(x, y));
+   reusableMainTranslate.X = x;
+   reusableMainTranslate.Y = y;
+   drawingContext.PushTransform(reusableMainTranslate);
    if (shadowBrush != null) {
-    drawingContext.PushTransform(new TranslateTransform(0, LyricsLineLayoutEngine.ShadowOffsetY));
+    drawingContext.PushTransform(ShadowOffsetTransform);
     drawingContext.DrawGeometry(shadowBrush, null, glyphs);
     drawingContext.Pop();
    }
@@ -1240,14 +1565,16 @@ namespace AMLyrics {
   }
 
   void RenderWordSweepSlice(DrawingContext drawingContext, double x, double y, Brush playedBrush, Pen outline, Brush shadowBrush, LinearGradientBrush opacityMask) {
-   drawingContext.PushTransform(new TranslateTransform(x, y));
+   reusableMainTranslate.X = x;
+   reusableMainTranslate.Y = y;
+   drawingContext.PushTransform(reusableMainTranslate);
    RenderWordSweepGeometryLocal(drawingContext, playedBrush, outline, shadowBrush, opacityMask);
    drawingContext.Pop();
   }
 
   void RenderWordSweepGeometryLocal(DrawingContext drawingContext, Brush playedBrush, Pen outline, Brush shadowBrush, LinearGradientBrush opacityMask) {
    if (shadowBrush != null) {
-    drawingContext.PushTransform(new TranslateTransform(0, LyricsLineLayoutEngine.ShadowOffsetY));
+    drawingContext.PushTransform(ShadowOffsetTransform);
     drawingContext.DrawGeometry(shadowBrush, null, glyphs);
     drawingContext.Pop();
    }
@@ -1261,17 +1588,7 @@ namespace AMLyrics {
   }
 
   void DrawGlowGeometry(DrawingContext drawingContext, Geometry geometry) {
-   Color glowStart = Color.FromArgb(85, highlightStartColor.R, highlightStartColor.G, highlightStartColor.B);
-   Color glowEnd = Color.FromArgb(85, highlightEndColor.R, highlightEndColor.G, highlightEndColor.B);
-   Point endPoint = orientation == LyricsOrientation.Vertical
-    ? new Point(0, Math.Max(1, verticalContentHeight))
-    : new Point(Math.Max(1, textWidth), 0);
-   var glowBrush = new LinearGradientBrush(glowStart, glowEnd, new Point(0, 0), endPoint) {
-    MappingMode = BrushMappingMode.Absolute
-   };
-   double thickness = Math.Max(3.5, Presentation.FontSize * 0.18);
-   Pen glowPen = new Pen(glowBrush, thickness) { LineJoin = PenLineJoin.Round };
-   drawingContext.DrawGeometry(null, glowPen, geometry);
+   drawingContext.DrawGeometry(null, GetGlowPen(), geometry);
   }
 
   static string SanitizeSingleLine(string raw) {

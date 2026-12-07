@@ -566,6 +566,7 @@ namespace AMLyrics {
   bool isActive;
   bool needLiveFallback;
   bool lowIntensityPolling;
+  bool pollingPaused;
   volatile bool stopRequested;
   int disposed;
 
@@ -630,6 +631,23 @@ namespace AMLyrics {
      bool wasLowIntensity = lowIntensityPolling;
      lowIntensityPolling = lowIntensity;
      if (wasLowIntensity && !lowIntensity) shouldWake = true;
+    }
+   }
+   if (shouldWake) SafeWake();
+  }
+
+  public bool IsPollingPaused {
+   get {
+    lock (gate) return pollingPaused;
+   }
+  }
+
+  public void SetPollingPaused(bool paused) {
+   bool shouldWake = false;
+   lock (gate) {
+    if (pollingPaused != paused) {
+     pollingPaused = paused;
+     shouldWake = true;
     }
    }
    if (shouldWake) SafeWake();
@@ -714,7 +732,7 @@ namespace AMLyrics {
   public void Dispose() {
    if (Interlocked.Exchange(ref disposed, 1) != 0) return;
    stopRequested = true;
-   SafeWake();
+   WakeWorkerHandle();
    if (worker != null && worker.IsAlive && Thread.CurrentThread != worker) {
     worker.Join(500);
    }
@@ -723,6 +741,10 @@ namespace AMLyrics {
 
   void SafeWake() {
    if (disposed != 0) return;
+   WakeWorkerHandle();
+  }
+
+  void WakeWorkerHandle() {
    try {
     wakeEvent.Set();
    } catch (ObjectDisposedException) {
@@ -734,16 +756,20 @@ namespace AMLyrics {
     bool active;
     bool liveFallback;
     bool lowIntensity;
+    bool paused;
     lock (gate) {
      active = isActive;
      liveFallback = needLiveFallback;
      lowIntensity = lowIntensityPolling;
+     paused = pollingPaused;
     }
 
     int delayMs;
     if (!active) {
      PublishSnapshot(new NativeLyricsSnapshot { Availability = NativeLyricsAvailability.Unavailable });
-     delayMs = 1500;
+     delayMs = (paused && !liveFallback) ? Timeout.Infinite : 1500;
+    } else if (paused && !liveFallback) {
+     delayMs = Timeout.Infinite;
     } else {
      NativeLyricsSnapshot snap = PollOnce();
      PublishSnapshot(snap);
@@ -781,24 +807,6 @@ namespace AMLyrics {
     }
    } finally {
     for (int i = 0; i < procs.Length; i++) procs[i].Dispose();
-   }
-
-   if (pids.Count == 0) {
-    Process[] all = Process.GetProcesses();
-    try {
-     for (int i = 0; i < all.Length; i++) {
-      try {
-       string name = all[i].ProcessName ?? "";
-       if (string.Equals(name, "AppleMusic", StringComparison.OrdinalIgnoreCase) ||
-           string.Equals(name, "AppleMusic.exe", StringComparison.OrdinalIgnoreCase)) {
-        pids.Add((uint)all[i].Id);
-       }
-      } catch {
-      }
-     }
-    } finally {
-     for (int i = 0; i < all.Length; i++) all[i].Dispose();
-    }
    }
    return pids;
   }

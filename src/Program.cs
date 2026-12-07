@@ -53,7 +53,7 @@ namespace AMLyrics {
     using (var show = new EventWaitHandle(false, EventResetMode.AutoReset, verification ? null : showEventName))
     using (var stop = new EventWaitHandle(false, EventResetMode.ManualReset)) {
      var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
-     IMediaSource media = smoke ? (IMediaSource)new TestMediaSource() : new WindowsMediaSource(Path.Combine(directory, "MediaSession.ps1"), false);
+     IMediaSource media = smoke ? (IMediaSource)new TestMediaSource() : CreateLiveMediaSource(directory);
      var window = new LyricsWindow(media, new LocalLyricsProvider(), verification, autoLaunch, settingsPath);
      int result = 0;
      Task listener = null;
@@ -144,6 +144,14 @@ namespace AMLyrics {
      return result;
     }
    }
+  }
+  static IMediaSource CreateLiveMediaSource(string directory) {
+   try {
+    if (NativeSmtcMediaSource.IsSupported()) {
+     return new NativeSmtcMediaSource(false);
+    }
+   } catch { }
+   return new WindowsMediaSource(Path.Combine(directory, "MediaSession.ps1"), false);
   }
 }
 }

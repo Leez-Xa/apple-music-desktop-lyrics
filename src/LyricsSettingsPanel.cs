@@ -292,6 +292,25 @@ namespace AMLyrics {
   double savedWindowLeft = double.NaN;
   double savedWindowTop = double.NaN;
   int[] customColors = new int[0];
+  bool hasLyricState;
+  string lastSourceArg;
+  string lastDetailArg;
+  string lastLanguageArg;
+  bool lastCanRetry;
+  bool lastCanImport;
+  bool lastIsNativeAppleCacheArg;
+  string lastLyricSource;
+  string lastLyricDetail;
+  string lastLyricLanguage;
+  bool lastNativeActive;
+  bool hasTimingState;
+  string lastTimingSummaryArg;
+  string lastTimingText;
+  bool lastCanAdjustTiming;
+  bool hasVersionSwitchState;
+  string lastSwitchVersionLabelArg;
+  string lastSwitchVersionLabel;
+  bool lastCanSwitchVersion;
 
   internal const double PopupGapDip = 8;
   internal Func<Forms.IWin32Window, DrawingColor, DrawingColor?> ColorDialogPicker { get; set; }
@@ -762,18 +781,50 @@ namespace AMLyrics {
   }
 
   public void SetLyricState(string source, string detail, bool canRetry, bool canImport, string languageStatus = null, bool isNativeAppleCache = false) {
+   if (hasLyricState &&
+       lastCanRetry == canRetry &&
+       lastCanImport == canImport &&
+       lastIsNativeAppleCacheArg == isNativeAppleCache &&
+       string.Equals(lastSourceArg, source, StringComparison.Ordinal) &&
+       string.Equals(lastDetailArg, detail, StringComparison.Ordinal) &&
+       string.Equals(lastLanguageArg, languageStatus, StringComparison.Ordinal)) {
+    return;
+   }
+
    bool nativeActive = isNativeAppleCache || (!string.IsNullOrWhiteSpace(source) &&
     (source.IndexOf("原生缓存", StringComparison.OrdinalIgnoreCase) >= 0 ||
      source.IndexOf("Apple Music 原生", StringComparison.OrdinalIgnoreCase) >= 0));
-   nativeCacheDot.Fill = nativeActive ? RecoveryGreenBrush : InactiveDotBrush;
-   string badge = nativeActive ? "Apple 原生缓存已激活" : "在线多源 / 本地歌词";
-   if (nativeCacheBadgeText.Text != badge) nativeCacheBadgeText.Text = badge;
-
    string nextSource = string.IsNullOrWhiteSpace(source) ? "歌词来源：未选择" : "歌词来源：" + source;
    string nextDetail = string.IsNullOrWhiteSpace(detail) ? "状态：暂无详细信息" : detail;
    string nextLanguage = string.IsNullOrWhiteSpace(languageStatus)
     ? "翻译/音译：随 Apple Music 原生歌词或双语 LRC 自动识别"
     : languageStatus;
+
+   bool changed = !hasLyricState ||
+    lastNativeActive != nativeActive ||
+    lastCanRetry != canRetry ||
+    lastCanImport != canImport ||
+    !string.Equals(lastLyricSource, nextSource, StringComparison.Ordinal) ||
+    !string.Equals(lastLyricDetail, nextDetail, StringComparison.Ordinal) ||
+    !string.Equals(lastLyricLanguage, nextLanguage, StringComparison.Ordinal);
+
+   hasLyricState = true;
+   lastSourceArg = source;
+   lastDetailArg = detail;
+   lastLanguageArg = languageStatus;
+   lastCanRetry = canRetry;
+   lastCanImport = canImport;
+   lastIsNativeAppleCacheArg = isNativeAppleCache;
+   lastNativeActive = nativeActive;
+   lastLyricSource = nextSource;
+   lastLyricDetail = nextDetail;
+   lastLyricLanguage = nextLanguage;
+   if (!changed) return;
+
+   Brush targetDotBrush = nativeActive ? RecoveryGreenBrush : InactiveDotBrush;
+   if (!ReferenceEquals(nativeCacheDot.Fill, targetDotBrush)) nativeCacheDot.Fill = targetDotBrush;
+   string badge = nativeActive ? "Apple 原生缓存已激活" : "在线多源 / 本地歌词";
+   if (nativeCacheBadgeText.Text != badge) nativeCacheBadgeText.Text = badge;
 
    if (sourceText.Text != nextSource) sourceText.Text = nextSource;
    if (detailText.Text != nextDetail) detailText.Text = nextDetail;
@@ -784,7 +835,22 @@ namespace AMLyrics {
   }
 
   public void SetTimingState(string timingSummary, bool canAdjustTiming) {
+   if (hasTimingState &&
+       lastCanAdjustTiming == canAdjustTiming &&
+       string.Equals(lastTimingSummaryArg, timingSummary, StringComparison.Ordinal)) {
+    return;
+   }
    string nextTiming = string.IsNullOrWhiteSpace(timingSummary) ? "当前歌曲校时：默认（0.0 秒）" : "当前歌曲校时：" + timingSummary;
+   bool changed = !hasTimingState ||
+    lastCanAdjustTiming != canAdjustTiming ||
+    !string.Equals(lastTimingText, nextTiming, StringComparison.Ordinal);
+
+   hasTimingState = true;
+   lastTimingSummaryArg = timingSummary;
+   lastTimingText = nextTiming;
+   lastCanAdjustTiming = canAdjustTiming;
+   if (!changed) return;
+
    if (timingStatusText.Text != nextTiming) timingStatusText.Text = nextTiming;
    if (earlierLargeButton.IsEnabled != canAdjustTiming) earlierLargeButton.IsEnabled = canAdjustTiming;
    if (earlierSmallButton.IsEnabled != canAdjustTiming) earlierSmallButton.IsEnabled = canAdjustTiming;
@@ -794,7 +860,22 @@ namespace AMLyrics {
   }
 
   public void SetVersionSwitchState(bool canSwitchVersion, string switchVersionLabel = null) {
+   if (hasVersionSwitchState &&
+       lastCanSwitchVersion == canSwitchVersion &&
+       string.Equals(lastSwitchVersionLabelArg, switchVersionLabel, StringComparison.Ordinal)) {
+    return;
+   }
    string nextSwitchLabel = string.IsNullOrWhiteSpace(switchVersionLabel) ? "换一版歌词" : switchVersionLabel;
+   bool changed = !hasVersionSwitchState ||
+    lastCanSwitchVersion != canSwitchVersion ||
+    !string.Equals(lastSwitchVersionLabel, nextSwitchLabel, StringComparison.Ordinal);
+
+   hasVersionSwitchState = true;
+   lastSwitchVersionLabelArg = switchVersionLabel;
+   lastSwitchVersionLabel = nextSwitchLabel;
+   lastCanSwitchVersion = canSwitchVersion;
+   if (!changed) return;
+
    if (switchVersionButton.IsEnabled != canSwitchVersion) switchVersionButton.IsEnabled = canSwitchVersion;
    if (!Equals(switchVersionButton.Content, nextSwitchLabel)) switchVersionButton.Content = nextSwitchLabel;
   }

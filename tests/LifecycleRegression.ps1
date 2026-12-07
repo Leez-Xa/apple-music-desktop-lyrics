@@ -248,19 +248,20 @@ try {
  Start-Sleep -Milliseconds 300
  Assert-True (@(Get-ScopedMediaWorkers).Count -eq 0) 'Step 1: zero scoped MediaSession.ps1 PowerShell child processes when Enabled=false'
 
- # 2) SET_ENABLED 1 -> Visible=true, Polling=true; SET_ENABLED 0 -> Visible=false, Polling=false & worker exits
+ # 2) SET_ENABLED 1 -> Visible=true, Polling=true (in-process native SMTC, zero PowerShell child); SET_ENABLED 0 -> Visible=false, Polling=false
  $s2On = Invoke-HostIpc 'SET_ENABLED 1'
  Assert-True ($s2On.Enabled -and $s2On.Visible -and $s2On.Polling) "Step 2: SET_ENABLED 1 reports Enabled=true, Visible=true, Polling=true ($($s2On.Raw))"
- Assert-True (Wait-Until { @(Get-ScopedMediaWorkers).Count -eq 1 }) 'Step 2: MediaSession.ps1 child process started when Enabled=true'
+ Start-Sleep -Milliseconds 300
+ Assert-True (@(Get-ScopedMediaWorkers).Count -eq 0) 'Step 2: zero MediaSession.ps1 PowerShell child processes when Enabled=true (native in-process SMTC)'
 
  $s2Off = Invoke-HostIpc 'SET_ENABLED 0'
  Assert-True (-not $s2Off.Enabled -and -not $s2Off.Visible -and -not $s2Off.Polling) "Step 2: SET_ENABLED 0 reports Enabled=false, Visible=false, Polling=false ($($s2Off.Raw))"
- Assert-True (Wait-Until { @(Get-ScopedMediaWorkers).Count -eq 0 }) 'Step 2: MediaSession.ps1 child process exited after SET_ENABLED 0'
+ Assert-True (Wait-Until { @(Get-ScopedMediaWorkers).Count -eq 0 }) 'Step 2: zero MediaSession.ps1 child processes after SET_ENABLED 0'
 
  # 3) SET_ENABLED 1 then DummyTarget exits -> host exits, Enabled=true preserved in settings.json, no orphan workers
  $s3On = Invoke-HostIpc 'SET_ENABLED 1'
  Assert-True ($s3On.Enabled -and $s3On.Visible -and $s3On.Polling) 'Step 3: SET_ENABLED 1 re-enabled overlay before target exit'
- Assert-True (Wait-Until { @(Get-ScopedMediaWorkers).Count -eq 1 }) 'Step 3: MediaSession.ps1 active prior to target exit'
+ Assert-True (@(Get-ScopedMediaWorkers).Count -eq 0) 'Step 3: zero MediaSession.ps1 PowerShell child processes prior to target exit'
  Stop-DummyTarget $t1
  Assert-True (Wait-Until { @(Get-ScopedHosts).Count -eq 0 } 8000) 'Step 3: scoped host exited automatically after DummyTarget exit'
  Assert-True (Wait-Until { @(Get-ScopedMediaWorkers).Count -eq 0 } 5000) 'Step 3: no orphan MediaSession.ps1 after host auto-exit'
@@ -271,7 +272,7 @@ try {
  Assert-True (Wait-Until { @(Get-ScopedHosts).Count -eq 1 } 8000) 'Step 4: watcher auto-launched scoped host on second DummyTarget launch'
  $s4 = Invoke-HostIpc 'GET_STATE'
  Assert-True ($s4.Enabled -and $s4.Visible -and $s4.Polling) "Step 4: auto-launched host immediately shows Visible=true, Polling=true ($($s4.Raw))"
- Assert-True (Wait-Until { @(Get-ScopedMediaWorkers).Count -eq 1 } 6000) 'Step 4: MediaSession.ps1 active for Enabled=true auto-launch'
+ Assert-True (@(Get-ScopedMediaWorkers).Count -eq 0) 'Step 4: zero MediaSession.ps1 PowerShell child processes for Enabled=true auto-launch'
  Stop-DummyTarget $t4
  Assert-True (Wait-Until { @(Get-ScopedHosts).Count -eq 0 -and @(Get-ScopedMediaWorkers).Count -eq 0 } 8000) 'Step 4: scoped host and worker exited cleanly after DummyTarget exit'
 
