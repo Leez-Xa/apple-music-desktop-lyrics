@@ -527,7 +527,8 @@ namespace AMLyrics {
   const uint DWMWA_CLOAKED = 14;
   const int MaxTimeBasedChildren = 400;
   const int MaxButtonTextChildren = 8;
-  const int MaxCacheEntries = 64;
+  const int MaxCacheEntries = 20;
+  const int UiaGcPollInterval = 60;
   const double TrackSwitchStaleGuardSeconds = 2.5;
 
   delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
@@ -569,6 +570,8 @@ namespace AMLyrics {
   bool pollingPaused;
   volatile bool stopRequested;
   int disposed;
+  AutomationElement cachedTimePane;
+  IntPtr cachedTimePaneHwnd;
 
   public AppleMusicNativeLyricsService() {
    worker = new Thread(WorkerLoop) {
@@ -752,40 +755,52 @@ namespace AMLyrics {
   }
 
   void WorkerLoop() {
-   while (!stopRequested) {
-    bool active;
-    bool liveFallback;
-    bool lowIntensity;
-    bool paused;
-    lock (gate) {
-     active = isActive;
-     liveFallback = needLiveFallback;
-     lowIntensity = lowIntensityPolling;
-     paused = pollingPaused;
-    }
+   int activePollCount = 0;
+   try {
+    while (!stopRequested) {
+     bool active;
+     bool liveFallback;
+     bool lowIntensity;
+     bool paused;
+     lock (gate) {
+      active = isActive;
+      liveFallback = needLiveFallback;
+      lowIntensity = lowIntensityPolling;
+      paused = pollingPaused;
+     }
 
-    int delayMs;
-    if (!active) {
-     PublishSnapshot(new NativeLyricsSnapshot { Availability = NativeLyricsAvailability.Unavailable });
-     delayMs = (paused && !liveFallback) ? Timeout.Infinite : 1500;
-    } else if (paused && !liveFallback) {
-     delayMs = Timeout.Infinite;
-    } else {
-     NativeLyricsSnapshot snap = PollOnce();
-     PublishSnapshot(snap);
-     if (snap.Availability == NativeLyricsAvailability.Available) {
-      delayMs = liveFallback ? 150 : (lowIntensity ? 1500 : 500);
+     int delayMs;
+     if (!active) {
+      ClearCachedTimePane();
+      PublishSnapshot(new NativeLyricsSnapshot { Availability = NativeLyricsAvailability.Unavailable });
+      delayMs = (paused && !liveFallback) ? Timeout.Infinite : 1500;
+     } else if (paused && !liveFallback) {
+      ClearCachedTimePane();
+      delayMs = Timeout.Infinite;
      } else {
-      delayMs = 1200;
+      NativeLyricsSnapshot snap = PollOnce();
+      PublishSnapshot(snap);
+      activePollCount++;
+      if (activePollCount >= UiaGcPollInterval) {
+       activePollCount = 0;
+       GC.Collect(1, GCCollectionMode.Optimized, false);
+      }
+      if (snap.Availability == NativeLyricsAvailability.Available) {
+       delayMs = liveFallback ? 150 : (lowIntensity ? 1500 : 500);
+      } else {
+       delayMs = 1200;
+      }
+     }
+
+     if (stopRequested) break;
+     try {
+      wakeEvent.WaitOne(delayMs);
+     } catch (ObjectDisposedException) {
+      break;
      }
     }
-
-    if (stopRequested) break;
-    try {
-     wakeEvent.WaitOne(delayMs);
-    } catch (ObjectDisposedException) {
-     break;
-    }
+   } finally {
+    ClearCachedTimePane();
    }
   }
 
@@ -834,14 +849,21 @@ namespace AMLyrics {
    return results;
   }
 
+  void ClearCachedTimePane() {
+   cachedTimePane = null;
+   cachedTimePaneHwnd = IntPtr.Zero;
+  }
+
   NativeLyricsSnapshot PollOnce() {
    HashSet<uint> pids = CollectAppleMusicPids();
    if (pids.Count == 0) {
+    ClearCachedTimePane();
     return new NativeLyricsSnapshot { Availability = NativeLyricsAvailability.Unavailable };
    }
 
    List<WindowCandidate> windows = FindVisibleMainWindows(pids);
    if (windows.Count == 0) {
+    ClearCachedTimePane();
     return new NativeLyricsSnapshot { Availability = NativeLyricsAvailability.Unavailable };
    }
 
@@ -851,6 +873,7 @@ namespace AMLyrics {
    }
 
    if (uncloaked.Count == 0) {
+    ClearCachedTimePane();
     return new NativeLyricsSnapshot { Availability = NativeLyricsAvailability.CloakedOtherDesktop };
    }
 
@@ -869,10 +892,23 @@ namespace AMLyrics {
    return fallbackStatus ?? new NativeLyricsSnapshot { Availability = NativeLyricsAvailability.Unavailable };
   }
 
-  static NativeLyricsSnapshot ReadWindowUia(IntPtr hwnd) {
+  NativeLyricsSnapshot ReadWindowUia(IntPtr hwnd) {
    try {
+    if (cachedTimePane != null && cachedTimePaneHwnd != hwnd) {
+     ClearCachedTimePane();
+    }
+
+    if (cachedTimePane != null && cachedTimePaneHwnd == hwnd) {
+     NativeLyricsSnapshot cachedSnap;
+     if (TryReadTimePane(cachedTimePane, true, out cachedSnap)) {
+      return cachedSnap;
+     }
+     ClearCachedTimePane();
+    }
+
     AutomationElement root = AutomationElement.FromHandle(hwnd);
     if (root == null) {
+     ClearCachedTimePane();
      return new NativeLyricsSnapshot { Availability = NativeLyricsAvailability.Unavailable };
     }
 
@@ -881,6 +917,7 @@ namespace AMLyrics {
      new PropertyCondition(AutomationElement.AutomationIdProperty, "TimeBasedLyrics"));
 
     if (timePane == null) {
+     ClearCachedTimePane();
      AutomationElement toggleBtn = root.FindFirst(
       TreeScope.Descendants,
       new PropertyCondition(AutomationElement.AutomationIdProperty, "LyricsToggleButton"));
@@ -894,103 +931,129 @@ namespace AMLyrics {
      return new NativeLyricsSnapshot { Availability = NativeLyricsAvailability.Unavailable };
     }
 
-    double vPercent = -1;
-    try {
-     object spObj;
-     if (timePane.TryGetCurrentPattern(ScrollPattern.Pattern, out spObj)) {
-      vPercent = ((ScrollPattern)spObj).Current.VerticalScrollPercent;
-     }
-    } catch {
+    cachedTimePane = timePane;
+    cachedTimePaneHwnd = hwnd;
+
+    NativeLyricsSnapshot snap;
+    if (TryReadTimePane(timePane, false, out snap)) {
+     return snap;
     }
 
-    Rect paneRect = Rect.Empty;
-    try {
-     paneRect = timePane.Current.BoundingRectangle;
-    } catch {
-    }
-
-    double paneTop = paneRect.IsEmpty ? 0 : paneRect.Top;
-    double paneHeight = paneRect.IsEmpty ? 0 : paneRect.Height;
-
-    var entries = new List<NativeLyricEntry>();
-    var walker = TreeWalker.ControlViewWalker;
-    AutomationElement child = null;
-    try {
-     child = walker.GetFirstChild(timePane);
-    } catch {
-    }
-
-    int childCount = 0;
-    while (child != null && childCount < MaxTimeBasedChildren) {
-     childCount++;
-     try {
-      var cur = child.Current;
-      string childId = cur.AutomationId ?? "";
-      if (!string.Equals(childId, "WritersTextBlock", StringComparison.OrdinalIgnoreCase) &&
-          cur.ControlType == ControlType.Button) {
-       Rect btnRect = cur.BoundingRectangle;
-       double top = btnRect.IsEmpty ? 0 : btnRect.Top;
-       double height = btnRect.IsEmpty ? 0 : btnRect.Height;
-
-       var childNodes = ReadDirectTextChildren(walker, child);
-       NativeLyricEntry entry = NativeLyricsParser.ClassifyButton(
-        cur.Name,
-        cur.IsEnabled,
-        childNodes,
-        cur.IsOffscreen,
-        top,
-        height);
-       entries.Add(entry);
-      }
-     } catch {
-     }
-
-     try {
-      child = walker.GetNextSibling(child);
-     } catch {
-      child = null;
-     }
-    }
-
-    if (entries.Count == 0) {
-     return new NativeLyricsSnapshot {
-      Availability = NativeLyricsAvailability.Empty,
-      PaneTop = paneTop,
-      PaneHeight = paneHeight,
-      VerticalScrollPercent = vPercent
-     };
-    }
-
-    int activeIndex = NativeLyricsParser.ResolveActiveIndex(entries, paneTop, paneHeight, vPercent);
-    bool hasTranslation = false;
-    bool hasRomanization = false;
-    var fpParts = new List<string>(3);
-
-    for (int i = 0; i < entries.Count; i++) {
-     NativeLyricEntry e = entries[i];
-     if (!string.IsNullOrEmpty(e.Translation)) hasTranslation = true;
-     if (!string.IsNullOrEmpty(e.Romanization)) hasRomanization = true;
-     if (!e.IsInstrumental && fpParts.Count < 3) {
-      string norm = LyricsMetadata.Normalize(e.Text);
-      if (norm.Length > 0) fpParts.Add(norm);
-     }
-    }
-
-    return new NativeLyricsSnapshot {
-     Availability = NativeLyricsAvailability.Available,
-     Entries = entries,
-     ActiveIndex = activeIndex,
-     PaneTop = paneTop,
-     PaneHeight = paneHeight,
-     VerticalScrollPercent = vPercent,
-     HasTranslation = hasTranslation,
-     HasRomanization = hasRomanization,
-     CapturedAtUtc = DateTime.UtcNow,
-     Fingerprint = string.Join("|", fpParts)
-    };
+    ClearCachedTimePane();
+    return new NativeLyricsSnapshot { Availability = NativeLyricsAvailability.Unavailable };
    } catch {
+    ClearCachedTimePane();
     return new NativeLyricsSnapshot { Availability = NativeLyricsAvailability.Unavailable };
    }
+  }
+
+  static bool TryReadTimePane(AutomationElement timePane, bool fromCache, out NativeLyricsSnapshot snapshot) {
+   snapshot = null;
+   if (timePane == null) return false;
+
+   double vPercent = -1;
+   try {
+    object spObj;
+    if (timePane.TryGetCurrentPattern(ScrollPattern.Pattern, out spObj)) {
+     vPercent = ((ScrollPattern)spObj).Current.VerticalScrollPercent;
+    }
+   } catch {
+    if (fromCache) return false;
+   }
+
+   Rect paneRect = Rect.Empty;
+   try {
+    paneRect = timePane.Current.BoundingRectangle;
+    if (fromCache && (paneRect.IsEmpty || double.IsNaN(paneRect.Height) || paneRect.Height <= 0 || timePane.Current.IsOffscreen)) {
+     return false;
+    }
+   } catch {
+    if (fromCache) return false;
+   }
+
+   double paneTop = paneRect.IsEmpty ? 0 : paneRect.Top;
+   double paneHeight = paneRect.IsEmpty ? 0 : paneRect.Height;
+
+   var entries = new List<NativeLyricEntry>();
+   var walker = TreeWalker.ControlViewWalker;
+   AutomationElement child = null;
+   try {
+    child = walker.GetFirstChild(timePane);
+   } catch {
+    if (fromCache) return false;
+   }
+
+   int childCount = 0;
+   while (child != null && childCount < MaxTimeBasedChildren) {
+    childCount++;
+    try {
+     var cur = child.Current;
+     string childId = cur.AutomationId ?? "";
+     if (!string.Equals(childId, "WritersTextBlock", StringComparison.OrdinalIgnoreCase) &&
+         cur.ControlType == ControlType.Button) {
+      Rect btnRect = cur.BoundingRectangle;
+      double top = btnRect.IsEmpty ? 0 : btnRect.Top;
+      double height = btnRect.IsEmpty ? 0 : btnRect.Height;
+
+      var childNodes = ReadDirectTextChildren(walker, child);
+      NativeLyricEntry entry = NativeLyricsParser.ClassifyButton(
+       cur.Name,
+       cur.IsEnabled,
+       childNodes,
+       cur.IsOffscreen,
+       top,
+       height);
+      entries.Add(entry);
+     }
+    } catch {
+    }
+
+    try {
+     child = walker.GetNextSibling(child);
+    } catch {
+     child = null;
+    }
+   }
+
+   if (entries.Count == 0) {
+    if (fromCache) return false;
+    snapshot = new NativeLyricsSnapshot {
+     Availability = NativeLyricsAvailability.Empty,
+     PaneTop = paneTop,
+     PaneHeight = paneHeight,
+     VerticalScrollPercent = vPercent
+    };
+    return true;
+   }
+
+   int activeIndex = NativeLyricsParser.ResolveActiveIndex(entries, paneTop, paneHeight, vPercent);
+   bool hasTranslation = false;
+   bool hasRomanization = false;
+   var fpParts = new List<string>(3);
+
+   for (int i = 0; i < entries.Count; i++) {
+    NativeLyricEntry e = entries[i];
+    if (!string.IsNullOrEmpty(e.Translation)) hasTranslation = true;
+    if (!string.IsNullOrEmpty(e.Romanization)) hasRomanization = true;
+    if (!e.IsInstrumental && fpParts.Count < 3) {
+     string norm = LyricsMetadata.Normalize(e.Text);
+     if (norm.Length > 0) fpParts.Add(norm);
+    }
+   }
+
+   snapshot = new NativeLyricsSnapshot {
+    Availability = NativeLyricsAvailability.Available,
+    Entries = entries,
+    ActiveIndex = activeIndex,
+    PaneTop = paneTop,
+    PaneHeight = paneHeight,
+    VerticalScrollPercent = vPercent,
+    HasTranslation = hasTranslation,
+    HasRomanization = hasRomanization,
+    CapturedAtUtc = DateTime.UtcNow,
+    Fingerprint = string.Join("|", fpParts)
+   };
+   return true;
   }
 
   static List<NativeChildNode> ReadDirectTextChildren(TreeWalker walker, AutomationElement button) {

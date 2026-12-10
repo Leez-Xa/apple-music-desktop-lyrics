@@ -71,6 +71,7 @@ namespace AMLyrics {
    public bool SearchedAll;
   }
   public const int MaxCandidates = 3;
+  const int MaxPreferredIdEntries = 128;
   static readonly Regex FractionalStampLine = new Regex(@"^\s*\[\d{1,4}:[0-5]?\d[\.:]\d{1,3}\]");
   readonly object clientGate = new object();
   readonly Func<HttpMessageHandler> handlerFactory;
@@ -81,6 +82,8 @@ namespace AMLyrics {
   readonly object gate = new object();
   readonly Dictionary<string,Cached> cache = new Dictionary<string,Cached>();
   readonly Dictionary<string,int> preferredIds = new Dictionary<string,int>();
+  readonly LinkedList<string> preferredIdOrder = new LinkedList<string>();
+  readonly Dictionary<string,LinkedListNode<string>> preferredIdNodes = new Dictionary<string,LinkedListNode<string>>();
   static readonly object rateGate = new object();
   static readonly Random backoffRandom = new Random();
   static readonly SemaphoreSlim requests = new SemaphoreSlim(1,1);
@@ -271,12 +274,44 @@ namespace AMLyrics {
     string.Equals(a.syncedLyrics, b.syncedLyrics, StringComparison.Ordinal) &&
     string.Equals(a.plainLyrics, b.plainLyrics, StringComparison.Ordinal);
   }
+  void SetPreferredIdLocked(string trackKey, int recordId) {
+   preferredIds[trackKey] = recordId;
+   LinkedListNode<string> node;
+   if (preferredIdNodes.TryGetValue(trackKey, out node)) {
+    if (!ReferenceEquals(node, preferredIdOrder.First)) {
+     preferredIdOrder.Remove(node);
+     preferredIdOrder.AddFirst(node);
+    }
+   } else {
+    node = preferredIdOrder.AddFirst(trackKey);
+    preferredIdNodes[trackKey] = node;
+   }
+   while (preferredIds.Count > MaxPreferredIdEntries && preferredIdOrder.Last != null) {
+    string oldestKey = preferredIdOrder.Last.Value;
+    preferredIdOrder.RemoveLast();
+    preferredIdNodes.Remove(oldestKey);
+    preferredIds.Remove(oldestKey);
+   }
+  }
+  void RemovePreferredIdLocked(string trackKey) {
+   preferredIds.Remove(trackKey);
+   LinkedListNode<string> node;
+   if (preferredIdNodes.TryGetValue(trackKey, out node)) {
+    preferredIdOrder.Remove(node);
+    preferredIdNodes.Remove(trackKey);
+   }
+  }
+  void ClearPreferredIdsLocked() {
+   preferredIds.Clear();
+   preferredIdOrder.Clear();
+   preferredIdNodes.Clear();
+  }
   public void LoadPreferredIds(IDictionary<string,int> values) {
    lock (gate) {
-    preferredIds.Clear();
+    ClearPreferredIdsLocked();
     if (values == null) return;
     foreach (var entry in values) {
-     if (!string.IsNullOrWhiteSpace(entry.Key) && entry.Value > 0) preferredIds[entry.Key] = entry.Value;
+     if (!string.IsNullOrWhiteSpace(entry.Key) && entry.Value > 0) SetPreferredIdLocked(entry.Key, entry.Value);
     }
    }
   }
@@ -286,13 +321,13 @@ namespace AMLyrics {
   public void SetPreferredId(string trackKey, int recordId) {
    if (string.IsNullOrWhiteSpace(trackKey)) return;
    lock (gate) {
-    if (recordId > 0) preferredIds[trackKey] = recordId;
-    else preferredIds.Remove(trackKey);
+    if (recordId > 0) SetPreferredIdLocked(trackKey, recordId);
+    else RemovePreferredIdLocked(trackKey);
    }
   }
   public void ClearPreferredId(string trackKey) {
    if (string.IsNullOrWhiteSpace(trackKey)) return;
-   lock (gate) preferredIds.Remove(trackKey);
+   lock (gate) RemovePreferredIdLocked(trackKey);
   }
   public LrclibCandidateState ReadCandidateState(TrackSnapshot track) {
    if (track == null) return new LrclibCandidateState();
@@ -485,7 +520,7 @@ namespace AMLyrics {
    LyricDocument nextDoc = BuildDocument(nextRecord, nextIndex, candidates.Count) ?? currentDocument;
    lock (gate) {
     if (candidates.Count > 1 && nextRecord != null && nextRecord.id > 0) {
-     preferredIds[track.Key] = nextRecord.id;
+     SetPreferredIdLocked(track.Key, nextRecord.id);
     }
     if (cache.Count >= 128) cache.Clear();
     cache[key] = new Cached {

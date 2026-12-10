@@ -283,6 +283,25 @@ class OnlineTests {
    var restoredLrclib = await multi.GetAsync(song, CancellationToken.None);
    Check(restoredLrclib != null && restoredLrclib.ProviderId == "lrclib" && restoredLrclib.Lines[0].Text == "LRCLIB Version 3" && restoredLrclib.Source.Contains("版本 5/5"),
     "MultiSource: preferred LRCLIB record restores version 3/3 after cache invalidation");
+
+   multi.Invalidate(song, true);
+   var prefsAfterClear = multi.ReadPreferredSources();
+   var idsAfterClear = lrc.Provider.ReadPreferredIds();
+   var resetDoc = await multi.GetAsync(song, CancellationToken.None);
+   Check(!prefsAfterClear.ContainsKey(song.Key) && !idsAfterClear.ContainsKey(song.Key) &&
+    resetDoc != null && resetDoc.ProviderId == "qq" && resetDoc.Source.Contains("版本 1/5"),
+    "MultiSource: Invalidate(track, true) clears preferredSources and lrclib preferredIds and restores default priority");
+
+   for (int i = 0; i < 135; i++) {
+    multi.SetPreferredSource("cap-track-" + i, "netease");
+    lrc.Provider.SetPreferredId("cap-track-" + i, 1000 + i);
+   }
+   var cappedSources = multi.ReadPreferredSources();
+   var cappedIds = lrc.Provider.ReadPreferredIds();
+   Check(cappedSources.Count == 128 && !cappedSources.ContainsKey("cap-track-0") && cappedSources.ContainsKey("cap-track-134"),
+    "MultiSource: caps preferredSources at 128 and evicts oldest entries");
+   Check(cappedIds.Count == 128 && !cappedIds.ContainsKey("cap-track-0") && cappedIds.ContainsKey("cap-track-134") && cappedIds["cap-track-134"] == 1134,
+    "LrclibLyricsProvider: caps preferredIds at 128 and evicts oldest entries");
   }
 
   int retryCalls = 0;

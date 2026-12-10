@@ -61,7 +61,7 @@ namespace AMLyrics {
    var sample = media.Read();
    if (sample.Track == null || !PlaybackMath.IsFresh(sample, DateTime.UtcNow)) return;
    notice = ""; versionNotice = ""; attempts = 1; retryAt = DateTime.UtcNow.AddSeconds(30);
-   if (online != null) online.Invalidate(sample.Track);
+   if (online != null) online.Invalidate(sample.Track, true);
    pendingSelection = lyrics.SelectAsync(sample.Track); Refresh();
   }
   async Task SwitchLyricsVersionAsync() {
@@ -263,7 +263,15 @@ namespace AMLyrics {
     pendingSelection = lyrics.SelectAsync(track);
    }
    var state = lyrics.Read();
-   if (online != null && !state.Loading && state.Document == null && DateTime.UtcNow >= retryAt && attempts < 3) {
+   bool hasFreshNativeLive = false;
+   if (nativeLyricsInstance != null && state.Document == null && state.Error.Length == 0) {
+    var probeNative = nativeLyricsInstance.ReadSnapshot();
+    hasFreshNativeLive = probeNative != null &&
+     probeNative.Availability == NativeLyricsAvailability.Available &&
+     probeNative.Entries.Count > 0 &&
+     nativeLyricsInstance.IsFreshForCurrentTrack(probeNative);
+   }
+   if (online != null && !state.Loading && state.Document == null && !hasFreshNativeLive && DateTime.UtcNow >= retryAt && attempts < 3) {
     attempts++; retryAt = DateTime.UtcNow.AddSeconds(60);
     online.Invalidate(track);
     pendingSelection = lyrics.SelectAsync(track); state = lyrics.Read();

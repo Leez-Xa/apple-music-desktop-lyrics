@@ -279,6 +279,149 @@ class Stage4Tests {
    Check(signaled && arrivedDoc != null && arrivedDoc.IsNativeAppleCache && arrivedDoc.Lines[0].Text == "Midnight rain",
     "AppleMusicCacheLyricsProvider: raises NativeCacheArrived hot-swap event when matching file lands");
   }
+
+  // 5. No-metadata file with LastWriteUtc > 20s ago: first match via online cross-check,
+  //    then MultiSourceLyricsProvider.Invalidate(track, true) + re-fetch still hits apple_cache.
+  string noMetaDir = Path.Combine(tempRoot, "fake-inetcache-nometa");
+  Directory.CreateDirectory(noMetaDir);
+  string noMetaTtml =
+   "<tt xmlns=\"http://www.w3.org/ns/ttml\" xmlns:itunes=\"http://music.apple.com/lyric-ttml-internal\">" +
+   " <body dur=\"03:10.000\"><div>" +
+   "  <p begin=\"00:05.000\" end=\"00:08.000\" itunes:key=\"L1\"><span begin=\"00:05.000\" end=\"00:08.000\">Autumn leaves are falling down</span></p>" +
+   "  <p begin=\"00:09.000\" end=\"00:12.000\" itunes:key=\"L2\"><span begin=\"00:09.000\" end=\"00:12.000\">Quiet breeze across the town</span></p>" +
+   "  <p begin=\"00:13.000\" end=\"00:16.000\" itunes:key=\"L3\"><span begin=\"00:13.000\" end=\"00:16.000\">Golden light before the night</span></p>" +
+   " </div></body></tt>";
+  string noMetaPath = Path.Combine(noMetaDir, "syllable-lyrics[10].json");
+  File.WriteAllText(noMetaPath, "{\"data\":[{\"id\":\"5550001\",\"attributes\":{\"ttmlLocalizations\":\"" + EscapeJsonString(noMetaTtml) + "\"}}]}", new UTF8Encoding(false));
+  File.SetLastWriteTimeUtc(noMetaPath, DateTime.UtcNow.AddSeconds(-35));
+
+  var noMetaTrack = new TrackSnapshot {
+   SourceAppId = "AppleMusic",
+   Title = "Autumn Leaves",
+   Artist = "Stage4 Artist",
+   Album = "Stage4 Album",
+   DurationSeconds = 190.0,
+   IsAppleMusic = true
+  };
+  var matchingOnlineDoc = new LyricDocument {
+   IsSynchronized = true,
+   ProviderId = "qq",
+   Lines = new List<LyricLine> {
+    new LyricLine(5.0, "Autumn leaves are falling down"),
+    new LyricLine(9.0, "Quiet breeze across the town"),
+    new LyricLine(13.0, "Golden light before the night")
+   }
+  };
+
+  using (var noMetaProvider = new AppleMusicCacheLyricsProvider(noMetaDir))
+  using (var multi = new MultiSourceLyricsProvider(new IOnlineLyricsSource[0], TimeSpan.FromSeconds(2), noMetaProvider, false)) {
+   // Before any match, >20s old file without metadata and without online doc should not match.
+   Check(noMetaProvider.TryGetCachedLyrics(noMetaTrack) == null,
+    "AppleMusicCacheLyricsProvider: old (>20s) no-metadata file does not match before binding");
+
+   // First match via Path A (online cross-check) binds file+ticks to track.Key.
+   var boundHit = noMetaProvider.TryGetCachedLyrics(noMetaTrack, matchingOnlineDoc);
+   Check(boundHit != null && boundHit.ProviderId == "apple_cache",
+    "AppleMusicCacheLyricsProvider: old (>20s) no-metadata file matches via online cross-check");
+
+   // Invalidate(track, true) and re-fetch via MultiSourceLyricsProvider -> still hits apple_cache!
+   multi.SetPreferredSource(noMetaTrack.Key, "qq");
+   multi.Invalidate(noMetaTrack, true);
+   var refetched = multi.GetAsync(noMetaTrack, CancellationToken.None).GetAwaiter().GetResult();
+   Check(refetched != null && refetched.IsNativeAppleCache && refetched.ProviderId == "apple_cache",
+    "AppleMusicCacheLyricsProvider: after Invalidate(track, true), re-fetch still hits apple_cache via bound revision");
+
+   // 6. Overwrite same path with new LastWriteUtc (>20s ago, different ticks) -> must NOT falsely match old binding.
+   string overwrittenTtml =
+    "<tt xmlns=\"http://www.w3.org/ns/ttml\" xmlns:itunes=\"http://music.apple.com/lyric-ttml-internal\">" +
+    " <body dur=\"03:10.000\"><div>" +
+    "  <p begin=\"00:05.000\" end=\"00:08.000\" itunes:key=\"L1\"><span begin=\"00:05.000\" end=\"00:08.000\">Completely different overwritten song</span></p>" +
+    " </div></body></tt>";
+   File.WriteAllText(noMetaPath, "{\"data\":[{\"id\":\"5550002\",\"attributes\":{\"ttmlLocalizations\":\"" + EscapeJsonString(overwrittenTtml) + "\"}}]}", new UTF8Encoding(false));
+   File.SetLastWriteTimeUtc(noMetaPath, DateTime.UtcNow.AddSeconds(-25));
+   var afterOverwrite = noMetaProvider.TryGetCachedLyrics(noMetaTrack);
+   Check(afterOverwrite == null,
+    "AppleMusicCacheLyricsProvider: overwritten file at same path (changed LastWriteUtc) does not falsely match old binding");
+  }
+
+  // 7. Online doc arrives -> SetActiveTrack(track, onlineDoc) with watcher running triggers debounced scan & NativeCacheArrived.
+  string activeScanDir = Path.Combine(tempRoot, "fake-inetcache-activescan");
+  Directory.CreateDirectory(activeScanDir);
+  string activeScanPath = Path.Combine(activeScanDir, "syllable-lyrics[20].json");
+  File.WriteAllText(activeScanPath, "{\"data\":[{\"id\":\"6660001\",\"attributes\":{\"ttmlLocalizations\":\"" + EscapeJsonString(noMetaTtml) + "\"}}]}", new UTF8Encoding(false));
+  File.SetLastWriteTimeUtc(activeScanPath, DateTime.UtcNow.AddSeconds(-40));
+
+  using (var scanProvider = new AppleMusicCacheLyricsProvider(activeScanDir)) {
+   var scanArrived = new ManualResetEventSlim(false);
+   LyricDocument scanDoc = null;
+   scanProvider.NativeCacheArrived += (t, d) => {
+    if (t != null && t.Key == noMetaTrack.Key && d != null) {
+     scanDoc = d;
+     scanArrived.Set();
+    }
+   };
+   scanProvider.SetActiveTrack(noMetaTrack, null);
+   scanProvider.StartWatching();
+   // Now online lyrics arrive -> SetActiveTrack with existingOnlineDoc triggers debounced scan.
+   scanProvider.SetActiveTrack(noMetaTrack, matchingOnlineDoc);
+   bool scanSignaled = scanArrived.Wait(2500);
+   scanProvider.StopWatching();
+   Check(scanSignaled && scanDoc != null && scanDoc.IsNativeAppleCache && scanDoc.Lines[0].Text == "Autumn leaves are falling down",
+    "AppleMusicCacheLyricsProvider: SetActiveTrack(track, onlineDoc) triggers debounced scan and fires NativeCacheArrived");
+  }
+
+  // 8. Capacity cap (64) and >32 newer-files prioritized lookup for matchedFileToTrackKey.
+  string capDir = Path.Combine(tempRoot, "fake-inetcache-cap");
+  Directory.CreateDirectory(capDir);
+  var capTracks = new List<TrackSnapshot>();
+  DateTime baseTime = DateTime.UtcNow.AddSeconds(-200);
+  using (var capProvider = new AppleMusicCacheLyricsProvider(capDir)) {
+   for (int i = 0; i < 65; i++) {
+    string line1 = "Unique lyric alpha line number " + i;
+    string line2 = "Unique lyric beta line number " + i;
+    string line3 = "Unique lyric gamma line number " + i;
+    string ttml =
+     "<tt xmlns=\"http://www.w3.org/ns/ttml\" xmlns:itunes=\"http://music.apple.com/lyric-ttml-internal\">" +
+     " <body dur=\"03:00.000\"><div>" +
+     "  <p begin=\"00:05.000\" end=\"00:08.000\" itunes:key=\"L1\"><span begin=\"00:05.000\" end=\"00:08.000\">" + line1 + "</span></p>" +
+     "  <p begin=\"00:09.000\" end=\"00:12.000\" itunes:key=\"L2\"><span begin=\"00:09.000\" end=\"00:12.000\">" + line2 + "</span></p>" +
+     "  <p begin=\"00:13.000\" end=\"00:16.000\" itunes:key=\"L3\"><span begin=\"00:13.000\" end=\"00:16.000\">" + line3 + "</span></p>" +
+     " </div></body></tt>";
+    string filePath = Path.Combine(capDir, "syllable-lyrics[" + (i + 1) + "].json");
+    File.WriteAllText(filePath, "{\"data\":[{\"id\":\"" + (700000 + i) + "\",\"attributes\":{\"ttmlLocalizations\":\"" + EscapeJsonString(ttml) + "\"}}]}", new UTF8Encoding(false));
+    File.SetLastWriteTimeUtc(filePath, baseTime.AddSeconds(i));
+
+    var t = new TrackSnapshot {
+     SourceAppId = "AppleMusic",
+     Title = "Cap Song " + i,
+     Artist = "Cap Artist",
+     DurationSeconds = 180.0,
+     IsAppleMusic = true
+    };
+    capTracks.Add(t);
+    var online = new LyricDocument {
+     IsSynchronized = true,
+     ProviderId = "qq",
+     Lines = new List<LyricLine> {
+      new LyricLine(5.0, line1),
+      new LyricLine(9.0, line2),
+      new LyricLine(13.0, line3)
+     }
+    };
+    var matched = capProvider.TryGetCachedLyrics(t, online);
+    if (matched == null) {
+     Check(false, "AppleMusicCacheLyricsProvider cap setup failed at index " + i);
+     break;
+    }
+   }
+
+   // Index 0 was the oldest of 65 -> evicted by 64-entry cap, so without online doc it should miss.
+   var evictedHit = capProvider.TryGetCachedLyrics(capTracks[0]);
+   // Index 1 is still in the 64-entry cache AND has 63 (>32) newer files -> prioritized lookup should still hit!
+   var retainedOldHit = capProvider.TryGetCachedLyrics(capTracks[1]);
+   Check(evictedHit == null && retainedOldHit != null && retainedOldHit.Lines[0].Text == "Unique lyric alpha line number 1",
+    "AppleMusicCacheLyricsProvider: enforces 64-entry matchedFileToTrackKey cap and prioritizes bound file beyond top 32");
+  }
  }
 
  static void TestLyricsRetimer() {

@@ -1058,7 +1058,8 @@ namespace AMLyrics {
    public bool HasSearchedAll;
   }
 
-  const int MaxCacheEntries = 24;
+  const int MaxCacheEntries = 12;
+  const int MaxPreferredSourceEntries = 128;
 
   readonly object sourcesGate = new object();
   readonly List<IOnlineLyricsSource> sources;
@@ -1076,6 +1077,43 @@ namespace AMLyrics {
   readonly LinkedList<string> cacheLru = new LinkedList<string>();
   readonly Dictionary<string, LinkedListNode<string>> cacheNodes = new Dictionary<string, LinkedListNode<string>>(StringComparer.Ordinal);
   readonly Dictionary<string, string> preferredSources = new Dictionary<string, string>(StringComparer.Ordinal);
+  readonly LinkedList<string> preferredSourceOrder = new LinkedList<string>();
+  readonly Dictionary<string, LinkedListNode<string>> preferredSourceNodes = new Dictionary<string, LinkedListNode<string>>(StringComparer.Ordinal);
+
+  void SetPreferredSourceLocked(string trackKey, string providerId) {
+   preferredSources[trackKey] = providerId;
+   LinkedListNode<string> node;
+   if (preferredSourceNodes.TryGetValue(trackKey, out node)) {
+    if (!ReferenceEquals(node, preferredSourceOrder.First)) {
+     preferredSourceOrder.Remove(node);
+     preferredSourceOrder.AddFirst(node);
+    }
+   } else {
+    node = preferredSourceOrder.AddFirst(trackKey);
+    preferredSourceNodes[trackKey] = node;
+   }
+   while (preferredSources.Count > MaxPreferredSourceEntries && preferredSourceOrder.Last != null) {
+    string oldestKey = preferredSourceOrder.Last.Value;
+    preferredSourceOrder.RemoveLast();
+    preferredSourceNodes.Remove(oldestKey);
+    preferredSources.Remove(oldestKey);
+   }
+  }
+
+  void RemovePreferredSourceLocked(string trackKey) {
+   preferredSources.Remove(trackKey);
+   LinkedListNode<string> node;
+   if (preferredSourceNodes.TryGetValue(trackKey, out node)) {
+    preferredSourceOrder.Remove(node);
+    preferredSourceNodes.Remove(trackKey);
+   }
+  }
+
+  void ClearPreferredSourcesLocked() {
+   preferredSources.Clear();
+   preferredSourceOrder.Clear();
+   preferredSourceNodes.Clear();
+  }
 
   void TouchCacheLocked(string key) {
    LinkedListNode<string> node;
@@ -1364,11 +1402,11 @@ namespace AMLyrics {
 
   public void LoadPreferredSources(IDictionary<string, string> values) {
    lock (gate) {
-    preferredSources.Clear();
+    ClearPreferredSourcesLocked();
     if (values == null) return;
     foreach (var entry in values) {
      if (!string.IsNullOrWhiteSpace(entry.Key) && !string.IsNullOrWhiteSpace(entry.Value)) {
-      preferredSources[entry.Key] = entry.Value.Trim();
+      SetPreferredSourceLocked(entry.Key, entry.Value.Trim());
      }
     }
    }
@@ -1381,14 +1419,14 @@ namespace AMLyrics {
   public void SetPreferredSource(string trackKey, string providerId) {
    if (string.IsNullOrWhiteSpace(trackKey)) return;
    lock (gate) {
-    if (!string.IsNullOrWhiteSpace(providerId)) preferredSources[trackKey] = providerId.Trim();
-    else preferredSources.Remove(trackKey);
+    if (!string.IsNullOrWhiteSpace(providerId)) SetPreferredSourceLocked(trackKey, providerId.Trim());
+    else RemovePreferredSourceLocked(trackKey);
    }
   }
 
   public void ClearPreferredSource(string trackKey) {
    if (string.IsNullOrWhiteSpace(trackKey)) return;
-   lock (gate) preferredSources.Remove(trackKey);
+   lock (gate) RemovePreferredSourceLocked(trackKey);
   }
 
   public MultiSourceCandidateState ReadCandidateState(TrackSnapshot track) {
@@ -1861,7 +1899,7 @@ namespace AMLyrics {
     item.Document = next.Document;
     TouchCacheLocked(key);
     if (total > 1 && !string.IsNullOrWhiteSpace(next.ProviderId)) {
-     preferredSources[track.Key] = next.ProviderId;
+     SetPreferredSourceLocked(track.Key, next.ProviderId);
     }
    }
    if (string.Equals(next.ProviderId, "lrclib", StringComparison.OrdinalIgnoreCase) && next.RecordId > 0 && LrclibProvider != null) {
@@ -1870,12 +1908,22 @@ namespace AMLyrics {
    return next.Document;
   }
 
-  public void Invalidate(TrackSnapshot track) {
+  public void Invalidate(TrackSnapshot track, bool clearPreferred = false) {
    if (track == null) return;
    string key = BuildCacheKey(track, track.DurationSeconds);
-   lock (gate) RemoveCacheLocked(key);
+   lock (gate) {
+    RemoveCacheLocked(key);
+    if (clearPreferred && !string.IsNullOrWhiteSpace(track.Key)) {
+     RemovePreferredSourceLocked(track.Key);
+    }
+   }
    LrclibLyricsProvider lrclib = GetExistingLrclibProvider();
-   if (lrclib != null) lrclib.Invalidate(track);
+   if (lrclib != null) {
+    lrclib.Invalidate(track);
+    if (clearPreferred && !string.IsNullOrWhiteSpace(track.Key)) {
+     lrclib.ClearPreferredId(track.Key);
+    }
+   }
   }
 
   public void Dispose() {

@@ -16,14 +16,22 @@ namespace AMLyrics {
   const double DurationToleranceWithMetadataSeconds = 2.5;
   const double DurationToleranceRecencyFallbackSeconds = 2.0;
   const double RecencyFallbackWindowSeconds = 15.0;
-  const int MaxCandidateFilesToInspect = 12;
+  const int MaxCandidateFilesToInspect = 32;
+  const int MaxMatchedFileEntries = 64;
   const int DefaultDebounceMs = 200;
+
+  sealed class MatchedFileRecord {
+   public string TrackKey;
+   public long LastWriteTicks;
+  }
 
   static readonly Regex SongIdFileRegex = new Regex(@"^(\d+)(?:\[\d+\])?\.json$", RegexOptions.IgnoreCase);
 
   readonly string customCacheRoot;
   readonly object gate = new object();
-  readonly Dictionary<string, string> matchedFileToTrackKey = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+  readonly Dictionary<string, MatchedFileRecord> matchedFileToTrackKey = new Dictionary<string, MatchedFileRecord>(StringComparer.OrdinalIgnoreCase);
+  readonly LinkedList<string> matchedFileOrder = new LinkedList<string>();
+  readonly Dictionary<string, LinkedListNode<string>> matchedFileNodes = new Dictionary<string, LinkedListNode<string>>(StringComparer.OrdinalIgnoreCase);
 
   FileSystemWatcher watcher;
   Timer debounceTimer;
@@ -66,6 +74,7 @@ namespace AMLyrics {
   }
 
   public void SetActiveTrack(TrackSnapshot track, LyricDocument existingOnlineDoc = null) {
+   bool shouldScan = false;
    lock (gate) {
     string prevKey = activeTrack != null ? activeTrack.Key : "";
     string nextKey = track != null ? track.Key : "";
@@ -75,6 +84,13 @@ namespace AMLyrics {
      lastNotifiedTrackKey = "";
      lastNotifiedFileStamp = "";
     }
+    if (existingOnlineDoc != null && watcher != null && track != null &&
+        !string.Equals(lastNotifiedTrackKey, nextKey, StringComparison.Ordinal)) {
+     shouldScan = true;
+    }
+   }
+   if (shouldScan) {
+    ScheduleDebouncedScan();
    }
   }
 
@@ -207,6 +223,30 @@ namespace AMLyrics {
    public DateTime LastWriteUtc;
   }
 
+  void RecordMatchedFileLocked(string fullPath, string trackKey, long lastWriteTicks) {
+   if (string.IsNullOrEmpty(fullPath) || string.IsNullOrEmpty(trackKey)) return;
+   matchedFileToTrackKey[fullPath] = new MatchedFileRecord {
+    TrackKey = trackKey,
+    LastWriteTicks = lastWriteTicks
+   };
+   LinkedListNode<string> node;
+   if (matchedFileNodes.TryGetValue(fullPath, out node)) {
+    if (!ReferenceEquals(node, matchedFileOrder.First)) {
+     matchedFileOrder.Remove(node);
+     matchedFileOrder.AddFirst(node);
+    }
+   } else {
+    node = matchedFileOrder.AddFirst(fullPath);
+    matchedFileNodes[fullPath] = node;
+   }
+   while (matchedFileToTrackKey.Count > MaxMatchedFileEntries && matchedFileOrder.Last != null) {
+    string oldestPath = matchedFileOrder.Last.Value;
+    matchedFileOrder.RemoveLast();
+    matchedFileNodes.Remove(oldestPath);
+    matchedFileToTrackKey.Remove(oldestPath);
+   }
+  }
+
   LyricDocument TryGetCachedLyricsInternal(TrackSnapshot track, LyricDocument existingOnlineDoc, out string matchedStamp) {
    matchedStamp = "";
    if (track == null || string.IsNullOrWhiteSpace(track.Title)) return null;
@@ -218,11 +258,41 @@ namespace AMLyrics {
    if (lyricFiles.Count == 0) return null;
 
    lyricFiles.Sort((a, b) => b.LastWriteUtc.CompareTo(a.LastWriteUtc));
-   int inspectCount = Math.Min(lyricFiles.Count, MaxCandidateFilesToInspect);
+
+   HashSet<string> boundPaths = null;
+   lock (gate) {
+    foreach (var kv in matchedFileToTrackKey) {
+     if (kv.Value != null && string.Equals(kv.Value.TrackKey, track.Key, StringComparison.Ordinal)) {
+      if (boundPaths == null) boundPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+      boundPaths.Add(kv.Key);
+     }
+    }
+   }
+
+   var candidatesToInspect = new List<CandidateFileInfo>(Math.Min(lyricFiles.Count, MaxCandidateFilesToInspect + (boundPaths != null ? boundPaths.Count : 0)));
+   HashSet<string> addedPaths = null;
+   if (boundPaths != null) {
+    addedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    for (int i = 0; i < lyricFiles.Count; i++) {
+     CandidateFileInfo fi = lyricFiles[i];
+     if (boundPaths.Contains(fi.FullPath) && addedPaths.Add(fi.FullPath)) {
+      candidatesToInspect.Add(fi);
+     }
+    }
+   }
+
+   int topLimit = Math.Min(lyricFiles.Count, MaxCandidateFilesToInspect);
+   for (int i = 0; i < topLimit; i++) {
+    CandidateFileInfo fi = lyricFiles[i];
+    if (addedPaths == null || !addedPaths.Contains(fi.FullPath)) {
+     candidatesToInspect.Add(fi);
+    }
+   }
+
    LyricsMetadata metadata = LyricsMetadata.FromTrack(track);
 
-   for (int i = 0; i < inspectCount; i++) {
-    CandidateFileInfo fi = lyricFiles[i];
+   for (int i = 0; i < candidatesToInspect.Count; i++) {
+    CandidateFileInfo fi = candidatesToInspect[i];
     string json = ReadFileShared(fi.FullPath);
     if (string.IsNullOrWhiteSpace(json)) continue;
 
@@ -246,9 +316,10 @@ namespace AMLyrics {
     doc.Source = CacheDisplayName;
     doc.IsNativeAppleCache = true;
 
-    string stampKey = fi.FullPath + "|" + fi.LastWriteUtc.Ticks.ToString(CultureInfo.InvariantCulture);
+    long lastWriteTicks = fi.LastWriteUtc.Ticks;
+    string stampKey = fi.FullPath + "|" + lastWriteTicks.ToString(CultureInfo.InvariantCulture);
     lock (gate) {
-     matchedFileToTrackKey[fi.FullPath] = track.Key;
+     RecordMatchedFileLocked(fi.FullPath, track.Key, lastWriteTicks);
     }
     matchedStamp = stampKey;
     return doc;
@@ -285,13 +356,23 @@ namespace AMLyrics {
    }
 
    // Song metadata JSON is absent or unreadable:
+   // First check if this exact file revision was already matched to the same track.
+   MatchedFileRecord prevRecord = null;
+   lock (gate) {
+    matchedFileToTrackKey.TryGetValue(lyricsFile.FullPath, out prevRecord);
+   }
+   bool sameFileRevision = prevRecord != null && prevRecord.LastWriteTicks == lyricsFile.LastWriteUtc.Ticks;
+   if (sameFileRevision && string.Equals(prevRecord.TrackKey, track.Key, StringComparison.Ordinal)) {
+    return true;
+   }
+
    // Path A: cross-check against existing online lyrics if available.
    if (existingOnlineDoc != null && CrossCheckWithOnlineLyrics(doc, existingOnlineDoc)) {
     return true;
    }
 
    // Path B: require tight recency + tight duration match (<= 2.0s),
-   // and never reuse a file already attributed to a different track.
+   // and never reuse an unchanged file already attributed to a different track.
    if (!hasBothDurations || Math.Abs(docDur - trackDur) > DurationToleranceRecencyFallbackSeconds) {
     return false;
    }
@@ -301,12 +382,8 @@ namespace AMLyrics {
     return false;
    }
 
-   lock (gate) {
-    string prevTrackKey;
-    if (matchedFileToTrackKey.TryGetValue(lyricsFile.FullPath, out prevTrackKey) &&
-        !string.Equals(prevTrackKey, track.Key, StringComparison.Ordinal)) {
-     return false;
-    }
+   if (sameFileRevision && !string.Equals(prevRecord.TrackKey, track.Key, StringComparison.Ordinal)) {
+    return false;
    }
 
    return true;

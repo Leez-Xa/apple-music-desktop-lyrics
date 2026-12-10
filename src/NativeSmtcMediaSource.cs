@@ -186,6 +186,7 @@ namespace AMLyrics {
   sealed class SmtcWorker {
    const int PollIntervalMs = 200;
    const int WinRtAsyncTimeoutMs = 2000;
+   const int RcwCleanupPollInterval = 300;
    const double MetadataRefreshMs = 500.0;
 
    sealed class PendingCommand {
@@ -204,12 +205,17 @@ namespace AMLyrics {
    readonly Thread thread;
 
    GlobalSystemMediaTransportControlsSessionManager manager;
-   GlobalSystemMediaTransportControlsSessionMediaProperties cachedProperties;
+   string cachedTitle = "";
+   string cachedArtist = "";
+   string cachedAlbum = "";
+   bool hasCachedProperties;
    string cachedSource = "";
    string previousTrackSig = "";
    DateTime metadataReadAt = DateTime.MinValue;
    double previousPosition;
    double previousDuration;
+   int pollCount;
+   bool trackChangedThisPoll;
 
    int hasActiveSession;
    int stopRequested;
@@ -300,6 +306,7 @@ namespace AMLyrics {
      while (Interlocked.CompareExchange(ref stopRequested, 0, 0) == 0) {
       wakeEvent.Reset();
       RefreshOnce();
+      MaybeCollectWinRtRcws();
 
       if (Interlocked.CompareExchange(ref stopRequested, 0, 0) != 0) break;
       if (HasPendingCommands()) continue;
@@ -338,6 +345,7 @@ namespace AMLyrics {
      if (session == null) {
       Interlocked.Exchange(ref hasActiveSession, 0);
       DrainPendingCommandsAsFailed();
+      if (!string.IsNullOrEmpty(previousTrackSig)) trackChangedThisPoll = true;
       ClearCachedTrackState();
       owner.Publish(this, new MediaSample {
        Status = "Waiting",
@@ -360,7 +368,7 @@ namespace AMLyrics {
       bool invoked = InvokeSessionCommand(session, pending.Command);
       pending.Completion.TrySetResult(invoked);
       if (invoked && (pending.Command == "prev" || pending.Command == "next")) {
-       cachedProperties = null;
+       ClearCachedProperties();
        forceMetadata = true;
       }
      }
@@ -378,6 +386,7 @@ namespace AMLyrics {
      Interlocked.Exchange(ref hasActiveSession, 0);
      DrainPendingCommandsAsFailed();
      manager = null;
+     if (!string.IsNullOrEmpty(previousTrackSig)) trackChangedThisPoll = true;
      ClearCachedTrackState();
      owner.Publish(this, new MediaSample {
       Status = "Error",
@@ -407,6 +416,7 @@ namespace AMLyrics {
      GlobalSystemMediaTransportControlsSession nextSession = SelectAppleMusicSession(sessions);
      if (nextSession == null) {
       Interlocked.Exchange(ref hasActiveSession, 0);
+      if (!string.IsNullOrEmpty(previousTrackSig)) trackChangedThisPoll = true;
       ClearCachedTrackState();
       owner.Publish(this, new MediaSample {
        Status = "Waiting",
@@ -418,7 +428,7 @@ namespace AMLyrics {
       return true;
      }
      if (!object.Equals(nextSession, failedSession)) {
-      cachedProperties = null;
+      ClearCachedProperties();
       owner.Publish(this, ReadSessionSample(nextSession, true));
       return true;
      }
@@ -436,27 +446,35 @@ namespace AMLyrics {
     bool durationChanged = Math.Abs(earlyDur - previousDuration) > 0.5;
 
     if (forceMetadata ||
-        cachedProperties == null ||
+        !hasCachedProperties ||
         !string.Equals(cachedSource, source, StringComparison.Ordinal) ||
         newTrackBoundary ||
         durationChanged ||
         (DateTime.UtcNow - metadataReadAt).TotalMilliseconds >= MetadataRefreshMs) {
-     cachedProperties = AwaitWinRt(session.TryGetMediaPropertiesAsync(), WinRtAsyncTimeoutMs);
+     GlobalSystemMediaTransportControlsSessionMediaProperties properties = AwaitWinRt(session.TryGetMediaPropertiesAsync(), WinRtAsyncTimeoutMs);
+     if (properties != null) {
+      cachedTitle = properties.Title ?? "";
+      cachedArtist = properties.Artist ?? "";
+      cachedAlbum = properties.AlbumTitle ?? "";
+      hasCachedProperties = true;
+     } else {
+      ClearCachedProperties();
+     }
      cachedSource = source;
      metadataReadAt = DateTime.UtcNow;
     }
 
-    GlobalSystemMediaTransportControlsSessionMediaProperties properties = cachedProperties;
-    string title = properties != null ? (properties.Title ?? "") : "";
-    string artist = properties != null ? (properties.Artist ?? "") : "";
-    string album = properties != null ? (properties.AlbumTitle ?? "") : "";
+    string title = cachedTitle;
+    string artist = cachedArtist;
+    string album = cachedAlbum;
     string trackSig = title + "\0" + artist;
 
     GlobalSystemMediaTransportControlsSessionPlaybackInfo playback = session.GetPlaybackInfo();
-    GlobalSystemMediaTransportControlsSessionTimelineProperties timeline = session.GetTimelineProperties();
-    if (!string.IsNullOrEmpty(previousTrackSig) && !string.Equals(trackSig, previousTrackSig, StringComparison.Ordinal)) {
-     timeline = session.GetTimelineProperties();
-    }
+    bool trackChanged = !string.IsNullOrEmpty(previousTrackSig) && !string.Equals(trackSig, previousTrackSig, StringComparison.Ordinal);
+    if (trackChanged) trackChangedThisPoll = true;
+    GlobalSystemMediaTransportControlsSessionTimelineProperties timeline = trackChanged
+     ? session.GetTimelineProperties()
+     : earlyTimeline;
     previousTrackSig = trackSig;
 
     DateTimeOffset now = DateTimeOffset.UtcNow;
@@ -564,8 +582,24 @@ namespace AMLyrics {
     return task.GetAwaiter().GetResult();
    }
 
+   void MaybeCollectWinRtRcws() {
+    pollCount++;
+    bool shouldCollect = trackChangedThisPoll || pollCount >= RcwCleanupPollInterval;
+    trackChangedThisPoll = false;
+    if (!shouldCollect) return;
+    pollCount = 0;
+    GC.Collect(1, GCCollectionMode.Optimized, false);
+   }
+
+   void ClearCachedProperties() {
+    cachedTitle = "";
+    cachedArtist = "";
+    cachedAlbum = "";
+    hasCachedProperties = false;
+   }
+
    void ClearCachedTrackState() {
-    cachedProperties = null;
+    ClearCachedProperties();
     cachedSource = "";
     previousTrackSig = "";
     metadataReadAt = DateTime.MinValue;
