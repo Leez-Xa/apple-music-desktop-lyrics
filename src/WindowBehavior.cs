@@ -246,7 +246,7 @@ namespace AMLyrics {
    currentPlaybackRate = track.PlaybackRate > 0 ? track.PlaybackRate : 1.0;
    bool showSmtcControls = !(media is TestMediaSource) || sample.CanPrevious || sample.CanPlayPause || sample.CanNext;
    overlayChrome.SetPlaybackControlState(showSmtcControls, track.IsPlaying, sample.CanPrevious, sample.CanPlayPause, sample.CanNext);
-   SetNativeCacheWatching(IsVisible && track.IsPlaying);
+   SetNativeCacheWatching(IsVisible);
    if (!(smokeMode && media is TestMediaSource)) {
     bool pointerInside = IsPointerInsideActiveOverlay();
     UpdateAutoFadeState(DateTime.UtcNow, !track.IsPlaying, pointerInside);

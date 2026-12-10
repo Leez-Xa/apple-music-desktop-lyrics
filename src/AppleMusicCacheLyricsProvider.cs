@@ -254,10 +254,8 @@ namespace AMLyrics {
    string root = ResolveCacheRoot();
    if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) return null;
 
-   List<CandidateFileInfo> lyricFiles = EnumerateFilesSafe(root, "syllable-lyrics*.json");
+   List<CandidateFileInfo> lyricFiles = EnumerateLyricCacheFiles(root);
    if (lyricFiles.Count == 0) return null;
-
-   lyricFiles.Sort((a, b) => b.LastWriteUtc.CompareTo(a.LastWriteUtc));
 
    HashSet<string> boundPaths = null;
    lock (gate) {
@@ -532,13 +530,15 @@ namespace AMLyrics {
   }
 
   static bool TitleMatches(string candidateTitleOrSlug, string targetTitle) {
-   string normCand = LyricsMetadata.Normalize(candidateTitleOrSlug);
-   string normTarget = LyricsMetadata.Normalize(targetTitle);
+   string simpCand = LyricsMetadata.ChineseScript(candidateTitleOrSlug ?? "", false);
+   string simpTarget = LyricsMetadata.ChineseScript(targetTitle ?? "", false);
+   string normCand = LyricsMetadata.Normalize(simpCand);
+   string normTarget = LyricsMetadata.Normalize(simpTarget);
    if (normCand.Length == 0 || normTarget.Length == 0) return false;
    if (string.Equals(normCand, normTarget, StringComparison.Ordinal)) return true;
 
-   string strippedCand = LyricsMetadata.Normalize(OnlineMatchScorer.StripVersionSuffixes(candidateTitleOrSlug));
-   string strippedTarget = LyricsMetadata.Normalize(OnlineMatchScorer.StripVersionSuffixes(targetTitle));
+   string strippedCand = LyricsMetadata.Normalize(OnlineMatchScorer.StripVersionSuffixes(simpCand));
+   string strippedTarget = LyricsMetadata.Normalize(OnlineMatchScorer.StripVersionSuffixes(simpTarget));
    if (strippedCand.Length > 0 && strippedTarget.Length > 0 &&
        string.Equals(strippedCand, strippedTarget, StringComparison.Ordinal)) {
     return true;
@@ -565,7 +565,7 @@ namespace AMLyrics {
    for (int i = 0; i < onlineDoc.Lines.Count; i++) {
     string primary, rom, trans;
     LyricsTrackResolver.ExtractParts(onlineDoc.Lines[i], out primary, out rom, out trans);
-    string norm = LyricsMetadata.Normalize(primary);
+    string norm = LyricsMetadata.Normalize(LyricsMetadata.ChineseScript(primary ?? "", false));
     if (norm.Length >= 2 && onlineSet.Add(norm)) {
      onlineList.Add(norm);
     }
@@ -577,7 +577,7 @@ namespace AMLyrics {
    for (int i = 0; i < cacheDoc.Lines.Count; i++) {
     string primary, rom, trans;
     LyricsTrackResolver.ExtractParts(cacheDoc.Lines[i], out primary, out rom, out trans);
-    string norm = LyricsMetadata.Normalize(primary);
+    string norm = LyricsMetadata.Normalize(LyricsMetadata.ChineseScript(primary ?? "", false));
     if (norm.Length < 2) continue;
     comparable++;
     if (onlineSet.Contains(norm)) {
@@ -599,6 +599,24 @@ namespace AMLyrics {
    if (comparable == 0) return false;
    if (matched >= 3) return true;
    return matched >= 2 && ((double)matched / comparable) >= 0.35;
+  }
+
+  static List<CandidateFileInfo> EnumerateLyricCacheFiles(string rootDir) {
+   List<CandidateFileInfo> syllableFiles = EnumerateFilesSafe(rootDir, "syllable-lyrics*.json");
+   syllableFiles.Sort((a, b) => b.LastWriteUtc.CompareTo(a.LastWriteUtc));
+   List<CandidateFileInfo> lineFiles = EnumerateFilesSafe(rootDir, "lyrics*.json");
+   if (lineFiles.Count == 0) return syllableFiles;
+   lineFiles.Sort((a, b) => b.LastWriteUtc.CompareTo(a.LastWriteUtc));
+
+   var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+   var combined = new List<CandidateFileInfo>(syllableFiles.Count + lineFiles.Count);
+   for (int i = 0; i < syllableFiles.Count; i++) {
+    if (seen.Add(syllableFiles[i].FullPath)) combined.Add(syllableFiles[i]);
+   }
+   for (int i = 0; i < lineFiles.Count; i++) {
+    if (seen.Add(lineFiles[i].FullPath)) combined.Add(lineFiles[i]);
+   }
+   return combined;
   }
 
   static List<CandidateFileInfo> EnumerateFilesSafe(string rootDir, string searchPattern) {

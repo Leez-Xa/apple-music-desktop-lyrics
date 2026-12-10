@@ -1529,9 +1529,13 @@ namespace AMLyrics {
 
      bool preferNative = string.IsNullOrWhiteSpace(preferredProviderId) ||
       string.Equals(preferredProviderId, AppleMusicCacheLyricsProvider.CacheProviderId, StringComparison.OrdinalIgnoreCase);
-     if (preferNative) {
+     bool nativeIsWordSynced = nativeDoc.IsWordSynchronized;
+     bool canReturnNativeImmediately = preferNative && (nativeIsWordSynced || !HasPotentialOnlineSources || enableFastFirst);
+     if (canReturnNativeImmediately) {
       List<SourceCandidate> immediateFormatted = BuildFormattedCandidates(completedResults, metadata);
       LyricDocument immediateDoc = immediateFormatted.Count > 0 ? immediateFormatted[0].Document : null;
+      bool needsBackgroundWordUpgrade = !nativeIsWordSynced && HasPotentialOnlineSources &&
+       string.IsNullOrWhiteSpace(preferredProviderId);
       var immediateEntry = new CachedEntry {
        Document = immediateDoc,
        Expires = DateTime.UtcNow.AddMinutes(720),
@@ -1541,6 +1545,19 @@ namespace AMLyrics {
       };
       lock (gate) {
        PutCacheLocked(key, immediateEntry);
+      }
+
+      if (needsBackgroundWordUpgrade) {
+       List<IOnlineLyricsSource> bgSources = EnsureSourcesInitialized();
+       if (bgSources.Count > 0) {
+        var bgTasks = new List<Task<List<SourceCandidate>>>(bgSources.Count);
+        for (int i = 0; i < bgSources.Count; i++) {
+         bgTasks.Add(FetchSourceCandidatesIsolatedAsync(bgSources[i], track, CancellationToken.None));
+        }
+        var ignoredBg = CompleteRemainingInBackgroundAsync(
+         track, key, immediateEntry, metadata, new List<SourceCandidate>(completedResults), bgTasks,
+         AppleMusicCacheLyricsProvider.CacheProviderId, 0);
+       }
       }
 
       return immediateDoc;
@@ -1605,7 +1622,7 @@ namespace AMLyrics {
        completedResults.Add(sc);
        bool hitPreferred = !string.IsNullOrWhiteSpace(preferredProviderId) &&
         string.Equals(sc.ProviderId, preferredProviderId, StringComparison.OrdinalIgnoreCase);
-       bool hitAmll = string.Equals(sc.ProviderId, "amll", StringComparison.OrdinalIgnoreCase) && sc.Document.IsSynchronized;
+       bool hitAmll = string.Equals(sc.ProviderId, "amll", StringComparison.OrdinalIgnoreCase) && sc.Document.IsWordSynchronized;
        if (hitPreferred || (string.IsNullOrWhiteSpace(preferredProviderId) && hitAmll)) {
         shouldReturnNow = true;
        } else {
@@ -1659,7 +1676,7 @@ namespace AMLyrics {
    if (returnedEarly && pending.Count > 0) {
     string currentSelectedProviderId = totalCount > 0 ? formattedCandidates[selectedIndex].ProviderId : "";
     int currentSelectedRecordId = totalCount > 0 ? formattedCandidates[selectedIndex].RecordId : 0;
-    var ignored = CompleteRemainingInBackgroundAsync(key, entry, metadata, completedResults, pending, currentSelectedProviderId, currentSelectedRecordId);
+    var ignored = CompleteRemainingInBackgroundAsync(track, key, entry, metadata, completedResults, pending, currentSelectedProviderId, currentSelectedRecordId);
    }
 
    return selectedDoc;
@@ -1702,9 +1719,7 @@ namespace AMLyrics {
 
    var ordered = deduped
     .Select((sc, idx) => new { Candidate = sc, Order = idx })
-    .OrderByDescending(x => string.Equals(x.Candidate.ProviderId, AppleMusicCacheLyricsProvider.CacheProviderId, StringComparison.OrdinalIgnoreCase) && x.Candidate.Document.IsSynchronized)
-    .ThenByDescending(x => string.Equals(x.Candidate.ProviderId, "amll", StringComparison.OrdinalIgnoreCase) && x.Candidate.Document.IsSynchronized)
-    .ThenByDescending(x => x.Candidate.Document.IsWordSynchronized)
+    .OrderByDescending(x => x.Candidate.Document.IsWordSynchronized)
     .ThenByDescending(x => x.Candidate.Document.IsSynchronized)
     .ThenBy(x => GetProviderPriority(x.Candidate.ProviderId))
     .ThenBy(x => x.Order)
@@ -1727,6 +1742,7 @@ namespace AMLyrics {
   }
 
   async Task CompleteRemainingInBackgroundAsync(
+   TrackSnapshot track,
    string cacheKey,
    CachedEntry targetEntry,
    LyricsMetadata metadata,
@@ -1751,6 +1767,7 @@ namespace AMLyrics {
     }
    }
 
+   LyricDocument upgradedDocToNotify = null;
    lock (gate) {
     CachedEntry current;
     if (!cache.TryGetValue(cacheKey, out current) || !ReferenceEquals(current, targetEntry) || current.HasSearchedAll) {
@@ -1759,12 +1776,14 @@ namespace AMLyrics {
 
     string effectiveProviderId = displayedProviderId;
     int effectiveRecordId = displayedRecordId;
+    bool wasWordSynced = current.Document != null && current.Document.IsWordSynchronized;
     if (current.Candidates != null && current.Candidates.Count > 0) {
      if (current.SelectedIndex >= 0 && current.SelectedIndex < current.Candidates.Count) {
       SourceCandidate curSel = current.Candidates[current.SelectedIndex];
       if (curSel != null && !string.IsNullOrWhiteSpace(curSel.ProviderId)) {
        effectiveProviderId = curSel.ProviderId;
        effectiveRecordId = curSel.RecordId;
+       if (curSel.Document != null) wasWordSynced = curSel.Document.IsWordSynchronized;
       }
      }
      for (int i = 0; i < current.Candidates.Count; i++) {
@@ -1776,22 +1795,47 @@ namespace AMLyrics {
      }
     }
 
+    string preferredProviderId = "";
+    if (track != null && !string.IsNullOrEmpty(track.Key)) {
+     preferredSources.TryGetValue(track.Key, out preferredProviderId);
+    }
+
     List<SourceCandidate> updatedCandidates = BuildFormattedCandidates(merged, metadata);
     current.Candidates = updatedCandidates;
     if (updatedCandidates.Count > 0) {
-     int keepIndex = -1;
-     if (effectiveRecordId > 0) {
-      keepIndex = updatedCandidates.FindIndex(c =>
-       string.Equals(c.ProviderId, effectiveProviderId, StringComparison.OrdinalIgnoreCase) &&
-       c.RecordId == effectiveRecordId);
+     bool shouldAutoUpgradeToWordSynced = !wasWordSynced &&
+      string.IsNullOrWhiteSpace(preferredProviderId) &&
+      updatedCandidates[0].Document != null &&
+      updatedCandidates[0].Document.IsWordSynchronized;
+     if (shouldAutoUpgradeToWordSynced) {
+      current.SelectedIndex = 0;
+      current.Document = updatedCandidates[0].Document;
+      upgradedDocToNotify = current.Document;
+     } else {
+      int keepIndex = -1;
+      if (effectiveRecordId > 0) {
+       keepIndex = updatedCandidates.FindIndex(c =>
+        string.Equals(c.ProviderId, effectiveProviderId, StringComparison.OrdinalIgnoreCase) &&
+        c.RecordId == effectiveRecordId);
+      }
+      if (keepIndex < 0) {
+       keepIndex = updatedCandidates.FindIndex(c => string.Equals(c.ProviderId, effectiveProviderId, StringComparison.OrdinalIgnoreCase));
+      }
+      current.SelectedIndex = keepIndex >= 0 ? keepIndex : 0;
+      current.Document = updatedCandidates[current.SelectedIndex].Document;
      }
-     if (keepIndex < 0) {
-      keepIndex = updatedCandidates.FindIndex(c => string.Equals(c.ProviderId, effectiveProviderId, StringComparison.OrdinalIgnoreCase));
-     }
-     current.SelectedIndex = keepIndex >= 0 ? keepIndex : 0;
-     current.Document = updatedCandidates[current.SelectedIndex].Document;
     }
     current.HasSearchedAll = true;
+   }
+
+   if (upgradedDocToNotify != null && track != null) {
+    Action<TrackSnapshot, LyricDocument> handler = NativeCacheArrived;
+    if (handler != null) {
+     try {
+      handler(track, upgradedDocToNotify);
+     } catch (Exception) {
+     }
+    }
    }
   }
 

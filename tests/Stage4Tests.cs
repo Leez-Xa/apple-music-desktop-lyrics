@@ -422,6 +422,109 @@ class Stage4Tests {
    Check(evictedHit == null && retainedOldHit != null && retainedOldHit.Lines[0].Text == "Unique lyric alpha line number 1",
     "AppleMusicCacheLyricsProvider: enforces 64-entry matchedFileToTrackKey cap and prioritizes bound file beyond top 32");
   }
+
+  // 9. Traditional/Simplified Chinese cross-check & lyrics*.json enumeration.
+  string tradDir = Path.Combine(tempRoot, "fake-inetcache-trad");
+  Directory.CreateDirectory(tradDir);
+  string tradLineTtml =
+   "<tt xmlns=\"http://www.w3.org/ns/ttml\" xmlns:itunes=\"http://music.apple.com/lyric-ttml-internal\">" +
+   " <body dur=\"03:20.000\"><div>" +
+   "  <p begin=\"00:10.000\" end=\"00:14.000\" itunes:key=\"L1\">愛你不是兩三天</p>" +
+   "  <p begin=\"00:15.000\" end=\"00:19.000\" itunes:key=\"L2\">每天卻想你很多遍</p>" +
+   "  <p begin=\"00:20.000\" end=\"00:24.000\" itunes:key=\"L3\">還不習慣孤獨街道</p>" +
+   " </div></body></tt>";
+  string tradLinePath = Path.Combine(tradDir, "lyrics[1].json");
+  File.WriteAllText(tradLinePath, "{\"data\":[{\"id\":\"8880001\",\"attributes\":{\"ttml\":\"" + EscapeJsonString(tradLineTtml) + "\"}}]}", new UTF8Encoding(false));
+  File.SetLastWriteTimeUtc(tradLinePath, DateTime.UtcNow.AddSeconds(-30));
+
+  var tradTrack = new TrackSnapshot {
+   SourceAppId = "AppleMusic",
+   Title = "爱你不是两三天",
+   Artist = "梁静茹",
+   DurationSeconds = 200.0,
+   IsAppleMusic = true
+  };
+  var simpOnlineWordDoc = new LyricDocument {
+   IsSynchronized = true,
+   ProviderId = "qq",
+   Source = "QQ 音乐",
+   Lines = new List<LyricLine> {
+    new LyricLine(8.0, "爱你不是两三天") { Words = new List<LyricWord> { new LyricWord(8.0, 9.0, "爱你", 0, 2), new LyricWord(9.0, 12.0, "不是两三天", 2, 5) } },
+    new LyricLine(13.0, "每天却想你很多遍") { Words = new List<LyricWord> { new LyricWord(13.0, 14.0, "每天", 0, 2), new LyricWord(14.0, 17.0, "却想你很多遍", 2, 6) } },
+    new LyricLine(18.0, "还不习惯孤独街道") { Words = new List<LyricWord> { new LyricWord(18.0, 20.0, "还不习惯", 0, 4), new LyricWord(20.0, 22.0, "孤独街道", 4, 4) } }
+   }
+  };
+  using (var tradProvider = new AppleMusicCacheLyricsProvider(tradDir)) {
+   var tradHit = tradProvider.TryGetCachedLyrics(tradTrack, simpOnlineWordDoc);
+   Check(tradHit != null && tradHit.IsNativeAppleCache && !tradHit.IsWordSynchronized,
+    "AppleMusicCacheLyricsProvider: reads lyrics*.json and matches Traditional cache against Simplified online lyrics");
+  }
+
+  // 10. Word-synced priority over line-only AM cache (sync mode + fast-first hot-upgrade + HandleNativeCacheArrived no-downgrade).
+  string lineOnlyDir = Path.Combine(tempRoot, "fake-inetcache-lineonly");
+  Directory.CreateDirectory(lineOnlyDir);
+  string lineOnlyJsonPath = Path.Combine(lineOnlyDir, "lyrics[2].json");
+  File.WriteAllText(lineOnlyJsonPath, "{\"data\":[{\"id\":\"9990001\",\"attributes\":{\"ttml\":\"" + EscapeJsonString(tradLineTtml) + "\"}}]}", new UTF8Encoding(false));
+  string lineOnlyMetaPath = Path.Combine(lineOnlyDir, "9990001.json");
+  File.WriteAllText(lineOnlyMetaPath, "{\"data\":[{\"id\":\"9990001\",\"attributes\":{\"name\":\"愛你不是兩三天\",\"durationInMillis\":200000}}]}", new UTF8Encoding(false));
+
+  // 10a. Non-fast-first: line-only AM cache loses to word-synced online source (and online source is retimed to AM native!).
+  using (var lineCache = new AppleMusicCacheLyricsProvider(lineOnlyDir))
+  using (var multiSync = new MultiSourceLyricsProvider(new IOnlineLyricsSource[] { new StubOnlineWordSource("qq", "QQ 音乐", simpOnlineWordDoc, 10) }, TimeSpan.FromSeconds(2), lineCache, false)) {
+   var best = multiSync.GetAsync(tradTrack, CancellationToken.None).GetAwaiter().GetResult();
+   Check(best != null && best.IsWordSynchronized && best.ProviderId == "qq" && best.RetimedFromNative,
+    "MultiSourceLyricsProvider: word-synced online source beats line-only AM cache and is retimed to native");
+  }
+
+  // 10b. Fast-first: line-only AM cache returns immediately, then background online word-synced source hot-upgrades via NativeCacheArrived.
+  using (var lineCacheFast = new AppleMusicCacheLyricsProvider(lineOnlyDir))
+  using (var multiFast = new MultiSourceLyricsProvider(new IOnlineLyricsSource[] { new StubOnlineWordSource("qq", "QQ 音乐", simpOnlineWordDoc, 60) }, TimeSpan.FromSeconds(2), lineCacheFast, true)) {
+   var upgradedEvent = new ManualResetEventSlim(false);
+   LyricDocument upgradedDoc = null;
+   multiFast.NativeCacheArrived += (t, d) => {
+    if (t != null && t.Key == tradTrack.Key && d != null && d.IsWordSynchronized) {
+     upgradedDoc = d;
+     upgradedEvent.Set();
+    }
+   };
+   var immediate = multiFast.GetAsync(tradTrack, CancellationToken.None).GetAwaiter().GetResult();
+   Check(immediate != null && immediate.ProviderId == "apple_cache" && !immediate.IsWordSynchronized,
+    "MultiSourceLyricsProvider: fast-first returns line-only AM cache immediately for zero wait");
+   bool gotUpgrade = upgradedEvent.Wait(2500);
+   Check(gotUpgrade && upgradedDoc != null && upgradedDoc.IsWordSynchronized && upgradedDoc.ProviderId == "qq",
+    "MultiSourceLyricsProvider: background word-synced source hot-upgrades line-only AM cache via NativeCacheArrived");
+  }
+
+  // 10c. Late-arriving line-only AM cache via HandleNativeCacheArrived does NOT downgrade already-selected word-synced online source.
+  using (var multiLate = new MultiSourceLyricsProvider(new IOnlineLyricsSource[] { new StubOnlineWordSource("qq", "QQ 音乐", simpOnlineWordDoc, 10) }, TimeSpan.FromSeconds(2), null, false)) {
+   var initialWord = multiLate.GetAsync(tradTrack, CancellationToken.None).GetAwaiter().GetResult();
+   Check(initialWord != null && initialWord.IsWordSynchronized && initialWord.ProviderId == "qq",
+    "MultiSourceLyricsProvider: initial online fetch selects word-synced qq");
+   var lineNative = TtmlParser.Parse(tradLineTtml, AppleMusicCacheLyricsProvider.CacheDisplayName);
+   var afterLateNative = multiLate.HandleNativeCacheArrived(tradTrack, lineNative);
+   Check(afterLateNative != null && afterLateNative.IsWordSynchronized && afterLateNative.ProviderId == "qq" && afterLateNative.RetimedFromNative,
+    "MultiSourceLyricsProvider: late line-only AM cache does not downgrade word-synced online lyrics and retimes it");
+  }
+ }
+
+ sealed class StubOnlineWordSource : IOnlineLyricsSource {
+  readonly string providerId;
+  readonly string displayName;
+  readonly LyricDocument doc;
+  readonly int delayMs;
+  public StubOnlineWordSource(string providerId, string displayName, LyricDocument doc, int delayMs) {
+   this.providerId = providerId;
+   this.displayName = displayName;
+   this.doc = doc;
+   this.delayMs = delayMs;
+  }
+  public string ProviderId { get { return providerId; } }
+  public string DisplayName { get { return displayName; } }
+  public async System.Threading.Tasks.Task<LyricDocument> FetchBestAsync(TrackSnapshot track, CancellationToken cancellationToken) {
+   if (delayMs > 0) await System.Threading.Tasks.Task.Delay(delayMs, cancellationToken).ConfigureAwait(false);
+   return doc;
+  }
+  public void Dispose() { }
  }
 
  static void TestLyricsRetimer() {
